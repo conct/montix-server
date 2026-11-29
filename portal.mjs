@@ -295,7 +295,15 @@ function bezahlt(db, belegId, betrag) {
 }
 
 export function portalSeiteDaten(db, kunde, heute = new Date().toISOString().slice(0, 10)) {
-  const firma = inhalt(db, 'roh', 'firma') ?? {};
+  // Firmendaten liegen im Abgleich als Rohwert {daten: "<JSON-Text>"} – erst auspacken (wie firmaVon in terminbuchung.mjs).
+  let firma = inhalt(db, 'roh', 'firma') ?? {};
+  if (typeof firma.daten === 'string') {
+    try {
+      firma = JSON.parse(firma.daten) ?? {};
+    } catch {
+      firma = {};
+    }
+  }
   const k = inhalt(db, 'kunden', kunde);
   const termine = alle(db, 'termine', kunde)
     .filter((t) => (t.bis ?? t.start?.slice(0, 10) ?? '') >= heute)

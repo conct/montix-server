@@ -186,6 +186,13 @@ export function oeffneSpeicher(ordner) {
       return 'ok';
     },
 
+    /** Die eigene Telefonnummer (jede Person für sich, POST /ich/telefon); leer löscht sie. */
+    eigeneTelefon(db, id, telefon) {
+      const wert = String(telefon ?? '').trim().slice(0, 40) || null;
+      db.prepare('update mitarbeiter set telefon = ? where id = ?').run(wert, id);
+      return wert ?? '';
+    },
+
     rechteSetzen(db, id, bereiche) {
       const wert = bereiche === null ? null : JSON.stringify(bereiche);
       return db.prepare('update mitarbeiter set bereiche = ? where id = ?').run(wert, id).changes > 0;
@@ -442,11 +449,20 @@ export function oeffneSpeicher(ordner) {
     /**
      * Änderungen eines Geräts übernehmen. Die jüngere Änderung gewinnt (Zeitstempel des Geräts);
      * Löschungen bleiben als Grabstein stehen, damit andere Geräte sie mitbekommen.
+     *
+     * `vorher` (freiwillig, neuere Apps): der Stand auf dem Server, auf dem die Änderung beruht
+     * (`geaendert` beim letzten Abholen, null = gab es noch nicht). Passt er nicht mehr, hat ein
+     * anderes Gerät dazwischen geschrieben — die Änderung wird mit Grund `veraltet` verworfen, die
+     * App holt den neuen Stand, führt zusammen und sendet erneut. Ohne `vorher` gilt die alte Regel.
+     *
+     * Ein ausgestellter Beleg ist festgeschrieben (GoBD): Er wird nie gelöscht, nie wieder Entwurf
+     * und behält seine Nummer — auch nicht durch ältere Apps. Grund `festgeschrieben`.
      */
     schreiben(db, von, aenderungen) {
       return inTransaktion(db, () => {
         let rev = db.prepare("select wert from stand where schluessel = 'rev'").get().wert;
-        const alt = db.prepare('select geaendert from daten where sammlung = ? and id = ?');
+        const alt = db.prepare('select geaendert, geloescht from daten where sammlung = ? and id = ?');
+        const altBeleg = db.prepare("select inhalt from daten where sammlung = 'belege' and id = ? and geloescht = 0");
         const setze = db.prepare(
           'insert into daten values (?, ?, ?, ?, ?, ?, ?) on conflict (sammlung, id) do update set inhalt = excluded.inhalt, geloescht = excluded.geloescht, geaendert = excluded.geaendert, rev = excluded.rev, von = excluded.von',
         );
@@ -454,9 +470,22 @@ export function oeffneSpeicher(ordner) {
         let uebernommen = 0;
         for (const a of aenderungen) {
           const vorher = alt.get(a.sammlung, a.id);
+          // Ein Grabstein zählt wie „gibt es nicht“: Wer ihn nicht kennt, sendet null.
+          if (a.vorher !== undefined && (vorher?.geaendert ?? null) !== a.vorher && !(vorher?.geloescht && a.vorher === null)) {
+            verworfen.push({ sammlung: a.sammlung, id: a.id, grund: 'veraltet' });
+            continue;
+          }
           if (vorher && vorher.geaendert >= a.geaendert) {
             verworfen.push({ sammlung: a.sammlung, id: a.id });
             continue;
+          }
+          if (a.sammlung === 'belege' && vorher) {
+            const b = altBeleg.get(a.id);
+            const fest = b ? JSON.parse(b.inhalt) : null;
+            if (fest?.status === 'ausgestellt' && (a.geloescht || a.inhalt?.status !== 'ausgestellt' || a.inhalt?.nummer !== fest.nummer)) {
+              verworfen.push({ sammlung: a.sammlung, id: a.id, grund: 'festgeschrieben' });
+              continue;
+            }
           }
           rev += 1;
           setze.run(a.sammlung, a.id, a.geloescht ? null : JSON.stringify(a.inhalt), a.geloescht ? 1 : 0, a.geaendert, rev, von);

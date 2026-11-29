@@ -6,7 +6,8 @@
 //   POST /push/aus                         → dieses Gerät bekommt keinen Push mehr
 //
 // Gesendet wird bei Alleinarbeits-Alarm und Entwarnung (an Kollegen und die Empfänger der Person)
-// und bei neuen Nachrichten (an die Empfänger der Nachricht).
+// und bei neuen Nachrichten (an die Empfänger der Nachricht). Bei Anrufen in Montix „<Name> ruft an“ und
+// „Verpasster Anruf“ an den Angerufenen (rtc.mjs, Kanal 'anrufe').
 
 const EXPO = 'https://exp.host/--/api/v2/push/send';
 const TOKEN = /^(ExponentPushToken|ExpoPushToken)\[[A-Za-z0-9_-]{10,}\]$/;

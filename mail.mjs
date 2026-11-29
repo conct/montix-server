@@ -17,7 +17,8 @@
 //   GET  /mail/anhang?ordner=&uid=&nr=     → { name, typ, daten }  Base64
 //   POST /mail/markieren {ordner, uid, gelesen}
 //   POST /mail/loeschen  {ordner, uid}      → in den Papierkorb (wo es einen gibt)
-//   POST /mail/senden    {an[], cc?[], betreff, text, antwortAuf?, referenzen?, antwortUid?, antwortOrdner?, anhaenge?[{name, typ, daten}]}
+//   POST /mail/senden    {an[], cc?[], betreff, text, html?, eingebettet?[{cid, typ, daten}], antwortAuf?, referenzen?, antwortUid?, antwortOrdner?, anhaenge?[{name, typ, daten}]}
+//                        html: gestaltete Fassung (multipart/alternative); eingebettet: Bilder dazu über cid: (Logo)
 
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -30,6 +31,7 @@ const HELFER = join(dirname(fileURLToPath(import.meta.url)), 'mail-helfer.py');
 const IMAP_PORTS = [993, 143];
 const SMTP_PORTS = [465, 587];
 const ANHAENGE_MAX = 10_000_000; // Base64-Zeichen insgesamt, gut 7 MB
+const HTML_MAX = 500_000; // Zeichen der gestalteten Fassung
 
 export class MailFehler extends Error {
   constructor(status, text) {
@@ -183,13 +185,23 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
       if (falsch) throw new MailFehler(400, `„${falsch}“ ist keine E-Mail-Adresse.`);
       if (an.length + cc.length > 50) throw new MailFehler(400, 'Höchstens 50 Empfänger.');
       const anhaenge = Array.isArray(b.anhaenge) ? b.anhaenge.map((d) => ({ name: text(d?.name, 200) || 'anhang', typ: text(d?.typ, 100) || 'application/octet-stream', daten: String(d?.daten ?? '') })) : [];
-      if (anhaenge.reduce((s, d) => s + d.daten.length, 0) > ANHAENGE_MAX) throw new MailFehler(413, 'Anhänge zusammen höchstens etwa 7 MB.');
+      const html = typeof b.html === 'string' && b.html.trim() ? b.html.slice(0, HTML_MAX) : undefined;
+      // Nur Bilder, Content-ID aus unbedenklichen Zeichen (steht in einer Kopfzeile) — und nur mit HTML.
+      const eingebettet =
+        html && Array.isArray(b.eingebettet)
+          ? b.eingebettet
+              .map((d) => ({ cid: text(d?.cid, 100).replace(/[^A-Za-z0-9.@_-]/g, ''), typ: text(d?.typ, 50), daten: String(d?.daten ?? '') }))
+              .filter((d) => d.cid && d.daten && /^image\/(png|jpeg|gif)$/.test(d.typ))
+              .slice(0, 5)
+          : [];
+      if ([...anhaenge, ...eingebettet].reduce((s, d) => s + d.daten.length, 0) > ANHAENGE_MAX) throw new MailFehler(413, 'Anhänge zusammen höchstens etwa 7 MB.');
       return rufen(konto, {
         aktion: 'senden',
         an,
         cc,
         betreff: text(b.betreff, 500),
         text: String(b.text ?? '').slice(0, 200_000),
+        ...(html ? { html, eingebettet } : {}),
         antwortAuf: text(b.antwortAuf, 500) || undefined,
         referenzen: text(b.referenzen, 4000) || undefined,
         antwortUid: b.antwortUid ? uidVon(b.antwortUid) : undefined,

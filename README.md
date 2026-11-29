@@ -11,7 +11,8 @@ ziehen zwei Geräte nie dieselbe. Offline arbeitet jedes Gerät weiter und schic
 beim nächsten Kontakt nach. Ändern zwei Geräte dasselbe, gewinnt die jüngere Änderung. Dazu
 kommen Alleinarbeit mit Alarm, Nachrichten, Push, Freigaben an andere Firmen, Objekträume,
 Terminmitteilungen an Kunden, das Postfach je Mitarbeiter, die Barkasse mit TSE und Touren für
-Speditionen mit Live-Lage, Empfänger-Link und Partnerbetrieben.
+Speditionen mit Live-Lage, Empfänger-Link und Partnerbetrieben, Online-Terminbuchung für Kunden und
+Anrufe unter Kollegen über das Internet.
 
 - **Node.js 24** oder neuer, **keine Pakete**: `node:sqlite` und `node:http` sind eingebaut.
 - Eine SQLite-Datei je Betrieb unter `daten/`. Sichern heißt: den Ordner `daten/` kopieren.
@@ -77,6 +78,9 @@ Geräte).
 | `MONTIX_KARTE_QUELLE` | `https://montix.feif.space/karte/karte.pmtiles` | Woher `node verwalten.mjs karte` die Datei holt |
 | `TSE_ANBIETER`, `TSE_API_KEY`, `TSE_API_SECRET`, `TSE_TSS_ID` | leer | Barkasse: Vorgabe für die TSE bei fiskaly (sonst in der App einrichten) |
 | `MONTIX_EZB` | an | `aus`: keine EZB-Referenzkurse holen (dann zeigt die App bei Fremdwährung keinen ungefähren Euro-Betrag) |
+| `STUN_URLS` | `stun:stun.cloudflare.com:3478` | Anrufe: STUN-Server, Komma-getrennt |
+| `TURN_URL`, `TURN_USERNAME`, `TURN_PASSWORD` | leer | Anrufe: eigener TURN-Server (z. B. coturn) mit festen Zugangsdaten, siehe „Anrufe“ |
+| `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN` | leer | Anrufe: TURN von Cloudflare Realtime statt eines eigenen; der Server holt kurzlebige Zugangsdaten |
 | `MONTIX_BMF` | an | `aus`: keine Umsatzsteuer-Umrechnungskurse beim BMF holen (dann gelten nur die Kurse, die die App mitbringt) |
 
 ## Was den Server verlässt
@@ -93,6 +97,10 @@ Geräte).
   Server die Meldungen und die Position zu dieser Tour.
 - **Fehler melden** in der App: Diese Meldung geht per Mail an den Montix-Support, damit wir
   helfen können.
+- **Anrufe**: Die Geräte fragen beim STUN-Server (Vorgabe Cloudflare) nach ihrer öffentlichen
+  Adresse. Mit TURN von Cloudflare holt der Server dort Zugangsdaten, und der Ton läuft bei Bedarf
+  verschlüsselt (DTLS-SRTP) über Cloudflare; Inhalte sieht dort niemand. Mit eigenem TURN bleibt
+  alles bei Ihnen.
 - Mails an Notfallkontakte, Kunden und Firmen gehen über Ihr `sendmail`.
 
 Sonst nichts: keine Statistik, keine Meldung an uns.
@@ -141,6 +149,19 @@ mv karte/karte-neu.pmtiles karte/karte.pmtiles
 
 Die bbox ist Deutschland (etwa 7 GB). Ohne Datei nehmen die Karten die Kacheln von OpenStreetMap;
 `/karte/info` sagt, was gilt. Ein Neustart ist nicht nötig.
+
+## Anrufe
+
+Kollegen eines Betriebs rufen sich in der App über das Internet an (nur Ton). Vermittelt wird über
+den WebSocket `/rtc` dieses Servers; der Proxy muss dafür WebSocket-Upgrades durchreichen
+(nginx: `proxy_set_header Upgrade $http_upgrade;` und `proxy_set_header Connection "upgrade";`).
+
+Im WLAN genügt meist STUN. Im Mobilfunk stehen Handys oft hinter einem NAT, durch das ohne
+TURN-Relay kein Ton kommt. Dann entweder einen eigenen TURN-Server betreiben (`TURN_URL`,
+`TURN_USERNAME`, `TURN_PASSWORD`, z. B. `turn:turn.ihre-firma.de:3478?transport=udp`) oder TURN bei
+Cloudflare Realtime anlegen (`CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN`). Ohne beides
+klappt ein Teil der Anrufe im Mobilfunk nicht. Schlüssel am besten in eine Datei, die nur der
+Dienst lesen darf (`EnvironmentFile=` in systemd).
 
 ## Aktualisieren
 

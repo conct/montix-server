@@ -3,7 +3,7 @@ import { createPublicKey, verify } from 'node:crypto';
 import { after, before, test } from 'node:test';
 
 import { ZENTRAL } from '../anbieter.mjs';
-import { erstelleDienst } from '../dienst.mjs';
+import { erstelleDienst, terminWann } from '../dienst.mjs';
 
 const geodienst = [];
 const GEO = {
@@ -88,6 +88,42 @@ test('Zwei Geräte gleichen ab; jüngere Änderung gewinnt; Löschen kommt an', 
   const letzte = r.daten.aenderungen.at(-1);
   assert.equal(letzte.geloescht, true);
   assert.equal(letzte.inhalt, undefined);
+});
+
+test('Mit `vorher`: Änderung nur auf dem erwarteten Stand; Grabstein zählt wie nicht vorhanden', async () => {
+  const a = await geraet('Vera', 'verwalter');
+  const k = (name, s) => ({ sammlung: 'kunden', id: 'kv1', geaendert: t(s), inhalt: { id: 'kv1', party: { name }, updatedAt: t(s) } });
+  let r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ ...k('Neu', 1), vorher: null }] } });
+  assert.equal(r.daten.uebernommen, 1);
+  // Noch einmal „neu“: Es gibt ihn schon → veraltet.
+  r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ ...k('Doppelt', 2), vorher: null }] } });
+  assert.deepEqual(r.daten.verworfen, [{ sammlung: 'kunden', id: 'kv1', grund: 'veraltet' }]);
+  // Auf dem richtigen Stand geht es durch, auf einem alten nicht.
+  r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ ...k('Zwei', 3), vorher: t(1) }] } });
+  assert.equal(r.daten.uebernommen, 1);
+  r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ ...k('Drei', 4), vorher: t(1) }] } });
+  assert.equal(r.daten.verworfen[0].grund, 'veraltet');
+  // Ohne `vorher` (ältere App): wie bisher, die jüngere gewinnt.
+  r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [k('Alt', 5)] } });
+  assert.equal(r.daten.uebernommen, 1);
+  // Nach dem Löschen darf ein Gerät, das den Grabstein nicht kennt, mit null neu anlegen.
+  await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ sammlung: 'kunden', id: 'kv1', geaendert: t(6), geloescht: true }] } });
+  r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ ...k('Wieder', 7), vorher: null }] } });
+  assert.equal(r.daten.uebernommen, 1);
+  assert.equal((await rufe('/abgleich', { token: a.token, body: { aenderungen: [{ ...k('x', 8), vorher: 'kein Datum' }] } })).status, 400);
+});
+
+test('Ausgestellter Beleg bleibt festgeschrieben, auch gegen ältere Apps', async () => {
+  const a = await geraet('Fritz', 'verwalter');
+  const beleg = (s, mehr) => ({ sammlung: 'belege', id: 'bf1', geaendert: t(s), inhalt: { id: 'bf1', art: 'rechnung', status: 'ausgestellt', nummer: 'RE-2026-0001', positionen: [], updatedAt: t(s), ...mehr } });
+  assert.equal((await rufe('/abgleich', { token: a.token, body: { aenderungen: [beleg(10)] } })).daten.uebernommen, 1);
+  // Zahlung dazu: erlaubt.
+  assert.equal((await rufe('/abgleich', { token: a.token, body: { aenderungen: [beleg(11, { zahlungen: [{ id: 'z1', betrag: 5 }] })] } })).daten.uebernommen, 1);
+  // Wieder Entwurf, andere Nummer, Löschen: abgewiesen, auch wenn jünger.
+  for (const a2 of [beleg(12, { status: 'entwurf' }), beleg(13, { nummer: 'RE-2026-0009' }), { sammlung: 'belege', id: 'bf1', geaendert: t(14), geloescht: true }]) {
+    const r = await rufe('/abgleich', { token: a.token, body: { aenderungen: [a2] } });
+    assert.deepEqual(r.daten.verworfen, [{ sammlung: 'belege', id: 'bf1', grund: 'festgeschrieben' }]);
+  }
 });
 
 test('Unbekannte Sammlung und kaputte Zeitstempel werden abgewiesen', async () => {
@@ -310,6 +346,14 @@ test('Mitarbeiterdaten: Verwalter pflegt Stammdaten und Rolle, letzter Verwalter
   // Ungültige Farbe wird nicht übernommen.
   await rufe('/mitarbeiter/daten', { token: chef.token, body: { id: sven.id, farbe: 'rot' } });
   assert.equal((await rufe('/mitarbeiter', { token: chef.token })).daten.find((m) => m.id === sven.id).farbe, '#2f855a');
+  // Telefon für den Anruf-Knopf: Kollegen sehen es; jede Person pflegt ihre eigene Nummer.
+  assert.equal((await rufe('/kollegen', { token: chef.token })).daten.find((k) => k.id === sven.id).telefon, '0171 123');
+  assert.equal((await rufe('/ich/telefon', { token: ma.token, body: { telefon: '  0171 999  ' } })).daten.telefon, '0171 999');
+  assert.equal((await rufe('/kollegen', { token: chef.token })).daten.find((k) => k.id === sven.id).telefon, '0171 999');
+  assert.equal((await rufe('/mitarbeiter', { token: chef.token })).daten.find((m) => m.id === sven.id).telefon, '0171 999');
+  assert.equal((await rufe('/ich/telefon', { token: ma.token, body: { telefon: 42 } })).status, 400);
+  assert.equal((await rufe('/ich/telefon', { token: ma.token, body: { telefon: '' } })).daten.telefon, '');
+  assert.equal((await rufe('/kollegen', { token: chef.token })).daten.find((k) => k.id === sven.id).telefon, '');
   // Sven wird Verwalter, Rita darf danach Monteur werden.
   await rufe('/mitarbeiter/daten', { token: chef.token, body: { id: sven.id, rolle: 'verwalter' } });
   assert.equal((await rufe('/mitarbeiter/daten', { token: chef.token, body: { id: chef.mitarbeiter.id, rolle: 'mitarbeiter' } })).status, 200);
@@ -455,6 +499,54 @@ test('Zeiterfassung: Urlaubsantrag nie selbst genehmigen, mit Antragspflicht nur
   m = await lesen();
   assert.equal(m.get(`${id}_antrag`).antrag.status, 'offen', 'geänderter Zeitraum wird wieder Antrag');
   await rufe('/abgleich', { token: chef.token, body: { aenderungen: [firma(false, 6)] } });
+});
+
+test('Plantafel: Einsatz neu, verschoben, umgeteilt, gelöscht – Mitteilung an die Betroffenen', async () => {
+  const dispo = await geraet('Dora', 'verwalter');
+  const a = await geraet('Arno', 'mitarbeiter');
+  const b = await geraet('Bea', 'mitarbeiter');
+  const DORA = 'ExponentPushToken[dora12345678]';
+  const ARNO = 'ExponentPushToken[arno12345678]';
+  const BEA = 'ExponentPushToken[bea123456789]';
+  for (const [w, tk] of [[dispo, DORA], [a, ARNO], [b, BEA]]) assert.equal((await rufe('/push/token', { token: w.token, body: { token: tk, plattform: 'android' } })).status, 200);
+  const an = (tk) => pushes.filter((p) => p.to === tk);
+  const tm = (inhalt, s, geloescht) => ({ sammlung: 'termine', id: 'tm_plantafel', geaendert: t(s), ...(geloescht ? { geloescht: true } : { inhalt: { id: 'tm_plantafel', titel: 'Bad Müller', start: '2099-03-02T08:00', dauerMin: 120, createdAt: t(1), updatedAt: t(s), ...inhalt } }) });
+  pushes.length = 0;
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: [tm({ mitarbeiter: [a.mitarbeiter.id] }, 10)] } });
+  assert.equal(an(ARNO).length, 1);
+  assert.equal(an(ARNO)[0].title, 'Neuer Einsatz: Bad Müller');
+  assert.equal(an(ARNO)[0].body, terminWann({ start: '2099-03-02T08:00', dauerMin: 120 }));
+  assert.equal(an(ARNO)[0].channelId, 'termine');
+  assert.equal(an(DORA).length, 0, 'wer plant, bekommt nichts');
+  // Unverändert noch einmal: nichts.
+  pushes.length = 0;
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: [tm({ mitarbeiter: [a.mitarbeiter.id] }, 11)] } });
+  assert.equal(pushes.length, 0);
+  // Auf einen anderen Tag und zu Bea: Arno ist ausgetragen, Bea neu.
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: [tm({ mitarbeiter: [b.mitarbeiter.id], start: '2099-03-04T08:00' }, 12)] } });
+  assert.equal(an(ARNO)[0].title, 'Nicht mehr eingeteilt: Bad Müller');
+  assert.equal(an(BEA)[0].title, 'Neuer Einsatz: Bad Müller');
+  // Länger: Bea bekommt „verschoben“ mit neuem und altem Stand.
+  pushes.length = 0;
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: [tm({ mitarbeiter: [b.mitarbeiter.id], start: '2099-03-04T08:00', bis: '2099-03-05' }, 13)] } });
+  assert.equal(an(BEA).length, 1);
+  assert.equal(an(BEA)[0].title, 'Termin verschoben: Bad Müller');
+  assert.match(an(BEA)[0].body, /^Neu: .+–.+, 08:00–10:00 \(vorher .+, 08:00–10:00\)$/);
+  assert.equal(pushes.length, 1);
+  // Gelöscht: Bea erfährt, dass er entfällt.
+  pushes.length = 0;
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: [tm(null, 14, true)] } });
+  assert.equal(an(BEA)[0]?.title, 'Termin entfällt: Bad Müller');
+  // Eine ganze Woche auf einmal: eine Sammelmitteilung statt fünf.
+  pushes.length = 0;
+  const woche = [1, 2, 3, 4, 5].map((n) => ({ sammlung: 'termine', id: `tm_woche${n}`, geaendert: t(15), inhalt: { id: `tm_woche${n}`, titel: `Tag ${n}`, start: `2099-03-0${n + 1}T07:00`, dauerMin: 480, mitarbeiter: [a.mitarbeiter.id] } }));
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: woche } });
+  assert.equal(an(ARNO).length, 1);
+  assert.equal(an(ARNO)[0].title, 'Einsatzplan geändert');
+  // Vergangenes melden wir nicht.
+  pushes.length = 0;
+  await rufe('/abgleich', { token: dispo.token, body: { aenderungen: [{ sammlung: 'termine', id: 'tm_alt', geaendert: t(16), inhalt: { id: 'tm_alt', titel: 'Alt', start: '2020-01-02T08:00', dauerMin: 60, mitarbeiter: [a.mitarbeiter.id] } }] } });
+  assert.equal(pushes.length, 0);
 });
 
 test('Alleinarbeit: Frist, Bestätigung, Fristalarm, Notruf, Kümmern, Ende', async () => {

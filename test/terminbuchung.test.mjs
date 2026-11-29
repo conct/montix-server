@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+
+import { erstelleDienst } from '../dienst.mjs';
+import { oeffneSpeicher } from '../speicher.mjs';
+import { aufraeumen, tabelle } from '../terminbuchung.mjs';
+import { belegung, buchbar, feiertage, feiertageIm, freieZeiten, leistungPruefen, minuten, personWaehlen } from '../terminbuchung-zeiten.mjs';
+
+// ——— Reine Rechnung ———
+
+const werktags = { 1: [{ von: '08:00', bis: '12:00' }], 2: [{ von: '08:00', bis: '12:00' }], 3: [{ von: '08:00', bis: '12:00' }], 4: [{ von: '08:00', bis: '12:00' }], 5: [{ von: '08:00', bis: '12:00' }] };
+const leistung = leistungPruefen({ id: 'wartung', name: 'Heizungswartung', dauerMin: 60, pufferMin: 30, vorlaufStd: 0, fensterTage: 30, rasterMin: 60, zeiten: werktags });
+
+test('Leistung prüfen: Name und Wochentag nötig, Zahlen in Grenzen', () => {
+  assert.throws(() => leistungPruefen({ name: '', zeiten: werktags }), /Namen/);
+  assert.throws(() => leistungPruefen({ name: 'X', zeiten: {} }), /Wochentag/);
+  const l = leistungPruefen({ name: 'X', dauerMin: 99999, pufferMin: -5, zeiten: { 1: [{ von: '09:00', bis: '08:00' }, { von: '13:00', bis: '15:00' }] } });
+  assert.equal(l.dauerMin, 720);
+  assert.equal(l.pufferMin, 0);
+  assert.deepEqual(l.zeiten, { 1: [{ von: '13:00', bis: '15:00' }] });
+});
+
+test('Freie Zeiten: Raster, Puffer, Termine, Urlaub, Feiertag, Vorlauf', () => {
+  // Montag 30.11.2026, 07:00 Uhr
+  const jetzt = '2026-11-30T07:00';
+  const termine = [
+    { start: '2026-11-30T10:00', dauerMin: 60, mitarbeiter: ['anna'] }, // Anna Mo 10–11
+    { start: '2026-12-01T08:00', dauerMin: 240 }, // Di vormittags ohne Zuständige → blockiert alle
+  ];
+  const zeiten = [{ mitarbeiter: 'bert', art: 'urlaub', beginn: '2026-11-30', ende: '2026-11-30' }];
+  const { belegt, abwesend } = belegung({ termine, zeiten, von: '2026-11-30', bis: '2026-12-31' });
+  const tage = freieZeiten({ leistung, personen: ['anna', 'bert'], belegt, abwesend, feiertage: new Set(['2026-12-02']), jetzt, tage: 3 });
+  // Montag: Bert im Urlaub; Anna 8 Uhr frei (endet 9, Puffer bis 9:30 < 10), 9 Uhr nicht (endet 10 + Puffer), 11 Uhr nicht (Puffer nach 11 Uhr)
+  assert.deepEqual(tage[0].zeiten.map((z) => [z.start.slice(11), z.personen]), [['08:00', ['anna']]]);
+  // Dienstag: Termin ohne Zuständige blockiert alle
+  assert.deepEqual(tage[1].zeiten, []);
+  // Mittwoch: Feiertag
+  assert.equal(tage[2].feiertag, true);
+
+  // Vorlauf 2 Stunden: um 07:00 ist 08:00 zu früh
+  assert.deepEqual(buchbar({ leistung: { ...leistung, vorlaufStd: 2 }, personen: ['anna'], belegt, abwesend, jetzt }, '2026-11-30T08:00'), []);
+  assert.deepEqual(buchbar({ leistung, personen: ['anna'], belegt, abwesend, jetzt }, '2026-11-30T08:00'), ['anna']);
+  // Nicht im Raster oder Wochenende
+  assert.deepEqual(buchbar({ leistung, personen: ['anna'], belegt, abwesend, jetzt }, '2026-11-30T08:30'), []);
+  assert.deepEqual(buchbar({ leistung, personen: ['anna'], belegt, abwesend, jetzt }, '2026-12-05T08:00'), []);
+  // Außerhalb des Buchungsfensters
+  assert.deepEqual(buchbar({ leistung: { ...leistung, fensterTage: 3 }, personen: ['anna'], belegt, abwesend, jetzt }, '2026-12-07T08:00'), []);
+});
+
+test('Mehrtägiger Termin blockiert jeden Tag, abgesagte und abgelehnte Urlaube nicht', () => {
+  const { belegt, abwesend } = belegung({
+    termine: [{ start: '2026-12-07T08:00', bis: '2026-12-09', dauerMin: 480, mitarbeiter: ['anna'] }, { start: '2026-12-10T08:00', dauerMin: 480, mitarbeiter: ['anna'], buchung: { abgesagt: true } }],
+    zeiten: [{ mitarbeiter: 'anna', art: 'urlaub', beginn: '2026-12-11', ende: '2026-12-11', antrag: { status: 'abgelehnt' } }],
+    von: '2026-12-01',
+    bis: '2026-12-31',
+  });
+  assert.equal(belegt.length, 3);
+  assert.equal(abwesend.size, 0);
+  const tage = freieZeiten({ leistung, personen: ['anna'], belegt, abwesend, jetzt: '2026-12-07T00:00', tage: 5 });
+  assert.deepEqual(tage.map((t) => t.zeiten.length), [0, 0, 0, 4, 4]);
+});
+
+test('Person mit der wenigsten Belegung am Tag', () => {
+  const belegt = [{ person: 'anna', von: minuten('2026-12-01T13:00'), bis: minuten('2026-12-01T15:00') }];
+  assert.equal(personWaehlen(['anna', 'bert'], belegt, '2026-12-01'), 'bert');
+  assert.equal(personWaehlen(['anna', 'bert'], [], '2026-12-01'), 'anna');
+});
+
+test('Feiertage: Buß- und Bettag nur in Sachsen, Fronleichnam in Bayern', () => {
+  assert.equal(feiertage(2026, { land: 'SN' }).get('2026-11-18'), 'Buß- und Bettag');
+  assert.equal(feiertage(2026, { land: 'BY' }).get('2026-11-18'), undefined);
+  assert.equal(feiertage(2026, { land: 'BY' }).get('2026-06-04'), 'Fronleichnam');
+  assert.deepEqual([...feiertageIm('2026-12-20', '2027-01-02', {})], ['2026-12-25', '2026-12-26', '2027-01-01']);
+});
+
+// ——— Über den Dienst ———
+
+const x = {};
+const mails = [];
+const pushes = [];
+
+before(async () => {
+  x.speicher = oeffneSpeicher(':memory:');
+  x.betrieb = x.speicher.betriebAnlegen('Heizung Muster');
+  x.server = erstelleDienst(x.speicher, {
+    zeitgeber: false,
+    senden: () => {},
+    push: async (n) => void pushes.push(...n),
+    buchungPost: async (db, von, mail) => (mails.push({ von, ...mail }), true),
+    buchungMindestMs: 0,
+  });
+  await new Promise((r) => x.server.listen(0, '127.0.0.1', r));
+  x.basis = `http://127.0.0.1:${x.server.address().port}`;
+});
+after(() => x.server.close());
+
+async function rufe(pfad, { token, body } = {}) {
+  const r = await fetch(x.basis + pfad, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  return { status: r.status, daten: await r.json().catch(() => null) };
+}
+async function geraet(name, rolle) {
+  const { code } = x.speicher.einladen(x.betrieb, name, rolle);
+  return (await rufe('/anmelden', { body: { code, geraet: name } })).daten;
+}
+const seite = async (pfad, form) => {
+  const r = await fetch(x.basis + pfad, form ? { method: 'POST', body: new URLSearchParams(form), redirect: 'manual' } : { redirect: 'manual' });
+  return { status: r.status, ort: r.headers.get('location'), html: await r.text() };
+};
+const pfadVon = (link) => new URL(link).pathname;
+const ersteZeit = (html) => html.match(/href="[^"]*&amp;start=([0-9-]{14})"/)?.[1] ?? html.match(/href="[^"]*&start=([0-9-]{14})"/)?.[1];
+const marke = (html) => html.match(/name="marke" value="([^"]+)"/)[1].replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const lang = (k) => `${k.slice(0, 10)}T${k.slice(10, 12)}:${k.slice(12)}`;
+
+const rundUm = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((wd) => [wd, [{ von: '00:00', bis: '24:00' }]]));
+
+test('Buchung als Anfrage: Seite, Formular, Spam-Schutz, Bestätigen, Termin im Abgleich, Absage durch Kunden', async () => {
+  const chef = await geraet('Erika Chefin', 'verwalter');
+  const monteur = await geraet('Max Monteur', 'mitarbeiter');
+  assert.equal((await rufe('/push/token', { token: monteur.token, body: { token: 'ExponentPushToken[monteur12345]', plattform: 'android' } })).status, 200);
+
+  // Ohne Einrichtung: keine Seite; Mitarbeiter darf nicht einrichten
+  assert.equal((await rufe('/buchung/einstellung', { token: monteur.token, body: { aktiv: true } })).status, 403);
+  const e = await rufe('/buchung/einstellung', { token: chef.token, body: { aktiv: true, modus: 'anfrage', leistungen: [{ id: 'notdienst', name: 'Heizung prüfen', dauerMin: 60, pufferMin: 0, vorlaufStd: 0, fensterTage: 14, rasterMin: 60, mitarbeiter: [monteur.mitarbeiter.id], zeiten: rundUm }] } });
+  assert.equal(e.status, 200, JSON.stringify(e.daten));
+  const link = e.daten.link;
+  assert.match(link, /\/buchen\/b[A-Za-z0-9_-]{22}$/);
+
+  // Eine Leistung: gleich die freien Zeiten
+  const zeiten = await seite(pfadVon(link));
+  assert.equal(zeiten.status, 200);
+  assert.match(zeiten.html, /Heizung prüfen/);
+  const start = ersteZeit(zeiten.html);
+  assert.ok(start, 'keine freie Zeit gefunden');
+  const formular = await seite(`${pfadVon(link)}?leistung=notdienst&start=${start}`);
+  assert.equal(formular.status, 200);
+  assert.match(formular.html, /name="webseite"/);
+  const daten = { leistung: 'notdienst', start: lang(start), marke: marke(formular.html), name: 'Kai Kunde', telefon: '0171 123', adresse: 'Weg 1, Ort', anliegen: 'Heizung kalt', einwilligung: '1' };
+
+  // Honeypot gefüllt → keine Buchung; ohne Einwilligung → Hinweis
+  assert.equal((await seite(pfadVon(link), { ...daten, webseite: 'http://spam' })).status, 400);
+  const ohne = await seite(pfadVon(link), { ...daten, einwilligung: '' });
+  assert.equal(ohne.status, 400);
+  assert.match(ohne.html, /Einwilligung/);
+  // Falsche Marke (andere Zeit) → keine Buchung
+  assert.equal((await seite(pfadVon(link), { ...daten, start: '2030-01-01T08:00' })).status, 400);
+
+  const ok = await seite(pfadVon(link), daten);
+  assert.equal(ok.status, 303, ok.html);
+  assert.match(ok.ort, /^\.\.\/gebucht\/g[A-Za-z0-9_-]{22}\?ok=anfrage$/);
+  const eigen = `/gebucht/${ok.ort.match(/gebucht\/([^?]+)/)[1]}`;
+  assert.match((await seite(`${eigen}?ok=anfrage`)).html, /Anfrage ist angekommen/);
+  assert.ok(pushes.some((p) => p.title === 'Neue Terminanfrage'));
+  assert.equal(mails.length, 0, 'ohne Postfach keine Mail');
+
+  // Dieselbe Zeit ist jetzt belegt (Anfrage hält sie frei)
+  const nochmal = await seite(`${pfadVon(link)}?leistung=notdienst&start=${start}`);
+  assert.equal(nochmal.status, 409);
+
+  // App sieht die Anfrage und bestätigt sie → Termin im Abgleich, mit Monteur
+  const stand = await rufe('/buchung', { token: monteur.token });
+  const b = stand.daten.buchungen[0];
+  assert.equal(b.status, 'anfrage');
+  assert.equal(b.person, monteur.mitarbeiter.id);
+  assert.equal(stand.daten.einstellung.schluessel, undefined);
+  const best = await rufe('/buchung/bestaetigen', { token: monteur.token, body: { id: b.id } });
+  assert.equal(best.status, 200, JSON.stringify(best.daten));
+  const abg = await rufe('/abgleich?seit=0', { token: chef.token });
+  const t = abg.daten.aenderungen.find((a) => a.sammlung === 'termine' && a.id === best.daten.termin);
+  assert.equal(t.inhalt.start, lang(start));
+  assert.deepEqual(t.inhalt.mitarbeiter, [monteur.mitarbeiter.id]);
+  assert.match(t.inhalt.notiz, /Kai Kunde · 0171 123/);
+  assert.equal(t.inhalt.buchung.id, b.id);
+
+  // Kunde sagt ab → unveränderter Termin wird gelöscht (Grabstein)
+  const ab = await seite(eigen, { aktion: 'absagen' });
+  assert.equal(ab.status, 303);
+  const nach = await rufe(`/abgleich?seit=${abg.daten.rev}`, { token: chef.token });
+  assert.ok(nach.daten.aenderungen.some((a) => a.id === best.daten.termin && a.geloescht));
+  assert.ok(pushes.some((p) => p.title === 'Termin vom Kunden abgesagt'));
+  // Zeit ist wieder frei
+  assert.equal((await seite(`${pfadVon(link)}?leistung=notdienst&start=${start}`)).status, 200);
+});
+
+test('Direkt gebucht mit Postfach: Bestätigungslink per Mail, dann Termin; verschieben; Aufräumen', async () => {
+  const chef = await geraet('Chef Zwei', 'verwalter');
+  const db = x.speicher.pruefe(chef.token).db;
+  tabelle(db);
+  // Ohne eigenes Postfach geht „aus meinem Postfach“ nicht
+  assert.equal((await rufe('/buchung/einstellung', { token: chef.token, body: { postfachIch: true } })).status, 400);
+  db.prepare('insert into mail_konto values (?, ?, ?)').run(chef.mitarbeiter.id, 'verschlüsselt', new Date().toISOString());
+  const e = await rufe('/buchung/einstellung', { token: chef.token, body: { aktiv: true, modus: 'direkt', postfachIch: true, leistungen: [{ id: 'beratung', name: 'Beratung', dauerMin: 30, vorlaufStd: 0, rasterMin: 30, fensterTage: 7, zeiten: rundUm }] } });
+  assert.equal(e.status, 200);
+  const link = pfadVon(e.daten.link);
+  const start = ersteZeit((await seite(link)).html);
+  const formular = await seite(`${link}?leistung=beratung&start=${start}`);
+  const ok = await seite(link, { leistung: 'beratung', start: lang(start), marke: marke(formular.html), name: 'Lea Leser', email: 'lea@example.org', einwilligung: '1' });
+  assert.equal(ok.status, 303, ok.html);
+  assert.match(ok.ort, /ok=unbestaetigt/);
+  const mail = mails.pop();
+  assert.equal(mail.von, chef.mitarbeiter.id);
+  assert.equal(mail.an, 'lea@example.org');
+  assert.match(mail.betreff, /bestätigen/);
+  const code = mail.text.match(/\?code=([A-Za-z0-9_-]+)/)[1];
+  const eigen = new URL(mail.text.match(/(http\S+)\?code=/)[1]).pathname;
+
+  // Ohne Code: nur Hinweis, kein Knopf; falscher Code geht nicht
+  assert.doesNotMatch((await seite(eigen)).html, /Buchung bestätigen<\/button>/);
+  assert.equal((await seite(eigen, { aktion: 'bestaetigen', code: 'falsch' })).status, 400);
+  assert.match((await seite(`${eigen}?code=${code}`)).html, /Buchung bestätigen<\/button>/);
+  const best = await seite(eigen, { aktion: 'bestaetigen', code });
+  assert.equal(best.status, 303);
+  assert.match(mails.pop().betreff, /Ihr Termin bei Heizung Muster/);
+  let z = db.prepare("select * from buchungen where email = 'lea@example.org'").get();
+  assert.equal(z.status, 'bestaetigt');
+  assert.ok(z.termin);
+
+  // Verschieben auf die nächste freie Zeit: Termin wandert mit
+  const liste = await seite(`${eigen}?verschieben=1`);
+  const neu = [...liste.html.matchAll(/start=([0-9-]{14})"/g)].map((m) => m[1]).find((s) => lang(s) !== z.start);
+  const bestaetigen = await seite(`${eigen}?verschieben=1&start=${neu}`);
+  assert.equal(bestaetigen.status, 200);
+  const v = await seite(eigen, { aktion: 'verschieben', start: lang(neu), marke: marke(bestaetigen.html) });
+  assert.equal(v.status, 303, v.html);
+  z = db.prepare('select * from buchungen where id = ?').get(z.id);
+  assert.equal(z.start, lang(neu));
+  const termin = JSON.parse(db.prepare("select inhalt from daten where sammlung = 'termine' and id = ?").get(z.termin).inhalt);
+  assert.equal(termin.start, lang(neu));
+  assert.match(mails.pop().betreff, /verschoben/);
+
+  // Löschfrist: 31 Tage nach dem Termin ist die Buchung weg
+  aufraeumen(db, Date.parse(`${z.start}:00Z`) + 31 * 86400000);
+  assert.equal(db.prepare('select count(*) as n from buchungen where id = ?').get(z.id).n, 0);
+});
+
+test('Ausgeschaltet oder unbekannter Link: keine Seite', async () => {
+  assert.equal((await seite('/buchen/bAAAAAAAAAAAAAAAAAAAAAA')).status, 404);
+  assert.equal((await seite('/gebucht/gAAAAAAAAAAAAAAAAAAAAAA')).status, 404);
+});

@@ -4,7 +4,7 @@
 //   POST /anmelden {code, geraet}   → { token, betrieb, mitarbeiter }     (Einladungscode einlösen)
 //   GET  /ich                       → { betrieb, mitarbeiter }
 //   GET  /abgleich?seit=<rev>       → { rev, mehr, aenderungen[] }
-//   POST /abgleich {aenderungen[]}  → { rev, uebernommen, verworfen[] }
+//   POST /abgleich {aenderungen[]}  → { rev, uebernommen, verworfen[] }   (Änderung mit `vorher`: nur wenn der Stand passt)
 //   POST /nummer {beleg, art, jahr} → { nummer }                          (idempotent je Beleg)
 //   POST /ausweis {kennung}         → { mitarbeiter: {id, name} }         (NFC-Ausweis; gesperrt → 403)
 //   Nur Verwalter:
@@ -16,6 +16,8 @@
 //   GET  /export                    → gesamter Bestand des Betriebs als JSON
 //   POST /vertrag {fassung}         → Zustimmung zum Vertrag zur Auftragsverarbeitung festhalten
 //   /kasse/*                        → Barkasse mit TSE (buchbares Modul) — siehe kasse.mjs
+//   GET  /rtc/ice-servers           → { iceServers, turn }                (Anrufe in Montix, turn.mjs)
+//   WebSocket /rtc                  → Vermittlung der Anrufe — siehe rtc.mjs (Anmeldung in der ersten Nachricht)
 //
 // Mit MONTIX_VERTRAG=pflicht (zentraler Betrieb) gehen Abgleich und Nummern erst, wenn ein
 // Verwalter dem Vertrag zur Auftragsverarbeitung zugestimmt hat. Beim eigenen Server entfällt das.
@@ -34,6 +36,8 @@ import { offeneZahlungenPruefen, PortalFehler, portalOeffentlich, portalWeg } fr
 import { alarmZiele, erstelleExpoPush, nachricht as pushNachricht, pushWeg, tokensVon } from './push.mjs';
 import { erstelleMail, MailFehler, pythonHelfer } from './mail.mjs';
 import { NachrichtFehler, nachrichtenweg } from './nachrichten.mjs';
+import { erstelleRtc } from './rtc.mjs';
+import { erstelleTurn } from './turn.mjs';
 import { erstelleZahlung, ZahlFehler } from './zahlung.mjs';
 import { erstelleBmf } from './bmf.mjs';
 import { erstelleKurse } from './kurse.mjs';
@@ -50,6 +54,8 @@ import { GERAETE_SEITE, geraeteDb, melden as geraetMelden, liste as geraeteListe
 import { erstellePartner, PartnerFehler } from './partner.mjs';
 // Abo und Postfach nur auf dem zentralen Server; im öffentlichen Paket leere Fassungen — siehe anbieter.mjs.
 import { betriebUuid, erstelleAbos, erstellePostfach, KaufFehler } from './anbieter.mjs';
+import { aufraeumen as buchungenAufraeumen, BuchungFehler, buchungOeffentlich, buchungWeg, erstelleBuchungsPost } from './terminbuchung.mjs';
+import { erstelleGeheim } from './geheim.mjs';
 import { aufraeumen as termineAufraeumen, erinnerungenVerschicken, TerminFehler, terminOeffentlich, terminWeg } from './terminmitteilung.mjs';
 
 export const VERSION = 1;
@@ -98,7 +104,9 @@ function pruefeAenderungen(liste) {
     if (typeof a.id !== 'string' || !a.id || a.id.length > 120) throw new Fehler(400, 'Ungültige id');
     if (typeof a.geaendert !== 'string' || !ISO.test(a.geaendert)) throw new Fehler(400, 'geaendert muss ein ISO-Zeitpunkt (UTC) sein');
     if (!a.geloescht && (typeof a.inhalt !== 'object' || a.inhalt === null)) throw new Fehler(400, 'inhalt fehlt');
-    return { sammlung: a.sammlung, id: a.id, geaendert: a.geaendert, geloescht: !!a.geloescht, inhalt: a.inhalt };
+    // Freiwillig (neuere Apps): Stand, auf dem die Änderung beruht — siehe speicher.schreiben.
+    if (a.vorher !== undefined && a.vorher !== null && (typeof a.vorher !== 'string' || !ISO.test(a.vorher))) throw new Fehler(400, 'vorher muss ein ISO-Zeitpunkt (UTC) oder null sein');
+    return { sammlung: a.sammlung, id: a.id, geaendert: a.geaendert, geloescht: !!a.geloescht, inhalt: a.inhalt, ...(a.vorher !== undefined ? { vorher: a.vorher } : {}) };
   });
 }
 
@@ -107,7 +115,8 @@ function pruefeAenderungen(liste) {
  * Aktionen legt nur ein Verwalter an. Anderes wird still übergangen statt abgewiesen — sonst
  * hinge ein Gerät mit einem verbotenen Eintrag bei jedem Abgleich fest.
  */
-const FIRMA_ROH = ['firma', 'logo', 'farben'];
+// `briefbogen`: eigenes Briefpapier als Hintergrund der Beleg-PDFs (src/features/company/briefbogen.ts).
+const FIRMA_ROH = ['firma', 'logo', 'farben', 'briefbogen'];
 
 /**
  * Warenwirtschaft (src/features/abgleich/rechte.ts): Lieferanten pflegt, wer „Einkauf“ darf
@@ -210,6 +219,70 @@ export function antragsMitteilungen(db, vorher, autor) {
   return nachrichten;
 }
 
+/**
+ * Einsätze melden (Plantafel, Kalender): Vor dem Schreiben den Stand der betroffenen Termine merken,
+ * danach vergleichen. Neu eingeteilt → „Neuer Einsatz“, Tag/Zeit/Länge geändert → „Termin verschoben“,
+ * ausgetragen → „Nicht mehr eingeteilt“, gelöscht → „Termin entfällt“. Wer selbst geändert hat, bekommt
+ * nichts; vergangene Termine melden wir nicht. Kanal „termine“, Antippen öffnet den Termin.
+ */
+const terminLesen = (db, id) => {
+  const r = db.prepare("select inhalt from daten where sammlung = 'termine' and id = ? and geloescht = 0").get(id);
+  return r ? JSON.parse(r.inhalt) : null;
+};
+export function terminStand(db, aenderungen) {
+  const stand = new Map();
+  for (const a of aenderungen) if (a.sammlung === 'termine' && !stand.has(a.id)) stand.set(a.id, terminLesen(db, a.id));
+  return stand;
+}
+const WT = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+const tagKurz = (iso) => {
+  const [j, m, t] = iso.split('-').map(Number);
+  return `${WT[new Date(Date.UTC(j, m - 1, t)).getUTCDay()]} ${String(t).padStart(2, '0')}.${String(m).padStart(2, '0')}.`;
+};
+const letzterTerminTag = (tm) => (tm.bis && tm.bis > tm.start.slice(0, 10) ? tm.bis : tm.start.slice(0, 10));
+export function terminWann(tm) {
+  const [h, m] = String(tm.start).slice(11, 16).split(':').map(Number);
+  const e = h * 60 + m + (Number(tm.dauerMin) || 0);
+  const zeit = `${tm.start.slice(11, 16)}–${String(Math.floor(e / 60) % 24).padStart(2, '0')}:${String(e % 60).padStart(2, '0')}`;
+  const bis = letzterTerminTag(tm);
+  return bis > tm.start.slice(0, 10) ? `${tagKurz(tm.start.slice(0, 10))}–${tagKurz(bis)}, ${zeit}` : `${tagKurz(tm.start.slice(0, 10))}, ${zeit}`;
+}
+export function terminMitteilungen(db, vorher, autor, heute = new Date().toISOString().slice(0, 10)) {
+  const nachrichten = [];
+  const zeitStand = (tm) => `${tm.start}|${letzterTerminTag(tm)}|${tm.dauerMin}`;
+  for (const [id, alt] of vorher) {
+    const neu = terminLesen(db, id);
+    const bezug = neu ?? alt;
+    if (!bezug?.start || (letzterTerminTag(bezug) < heute && (!alt?.start || letzterTerminTag(alt) < heute))) continue;
+    const altM = new Set(alt?.mitarbeiter ?? []);
+    const neuM = new Set(neu?.mitarbeiter ?? []);
+    const titel = String(bezug.titel || 'Termin').slice(0, 80);
+    const melden = (ziele, ueberschrift, text) => {
+      const z = [...ziele].filter((m) => m !== autor);
+      if (z.length) nachrichten.push({ ziele: z, titel: `${ueberschrift}: ${titel}`, text, termin: id });
+    };
+    if (!neu) {
+      if (alt) melden(altM, 'Termin entfällt', terminWann(alt));
+      continue;
+    }
+    melden([...neuM].filter((m) => !altM.has(m)), 'Neuer Einsatz', terminWann(neu));
+    if (alt) {
+      melden([...altM].filter((m) => !neuM.has(m)), 'Nicht mehr eingeteilt', terminWann(alt));
+      if (zeitStand(alt) !== zeitStand(neu)) melden([...neuM].filter((m) => altM.has(m)), 'Termin verschoben', `Neu: ${terminWann(neu)} (vorher ${terminWann(alt)})`);
+    }
+  }
+  // Viele Änderungen auf einmal (Woche umgeplant, Import): je Person eine Sammelmitteilung statt einer Flut.
+  const je = new Map();
+  for (const n of nachrichten) for (const m of n.ziele) je.set(m, (je.get(m) ?? 0) + 1);
+  const viele = [...je].filter(([, n]) => n > 3);
+  if (!viele.length) return nachrichten;
+  const sammel = new Set(viele.map(([m]) => m));
+  return [
+    ...nachrichten.map((n) => ({ ...n, ziele: n.ziele.filter((m) => !sammel.has(m)) })).filter((n) => n.ziele.length),
+    ...viele.map(([m, n]) => ({ ziele: [m], titel: 'Einsatzplan geändert', text: `${n} Termine sind neu oder geändert. Bitte im Kalender nachsehen.`, termin: null })),
+  ];
+}
+
 /** Lesen: Zeiten anderer nur mit dem Recht; das Verbandbuch (Gesundheitsdaten) nur der Verwalter, sonst die eigenen Einträge. */
 export function zeitenFiltern(ergebnis, m) {
   const alleZeiten = darfAlleZeiten(m);
@@ -254,7 +327,7 @@ export function erlaubte(liste, mitarbeiter, db) {
     if (a.sammlung === 'lieferanten') return darfEinkauf(mitarbeiter);
     if (a.sammlung === 'bestellungen') return darfEinkauf(mitarbeiter) || darfLager(mitarbeiter);
     if (a.sammlung === 'eingangsrechnungen') return darfEinkauf(mitarbeiter);
-    // Firmendaten, Logo und Firmenfarben ändert nur ein Verwalter — sonst trüge ein Mitarbeiter einen
+    // Firmendaten, Logo, Firmenfarben und Briefpapier ändert nur ein Verwalter — sonst trüge ein Mitarbeiter einen
     // anderen Absender auf allen Geräten des Betriebs ein.
     if (a.sammlung === 'roh' && FIRMA_ROH.includes(a.id)) return mitarbeiter.rolle === 'verwalter';
     // Arbeitsschutz: Gefährdungsbeurteilungen und Nachweise der Leute pflegt der Verwalter (sonst
@@ -307,6 +380,13 @@ export function erstelleDienst(
     tseAnfrage,
     // Partner-Weiterleitung zu anderen Servern (Touren); in Tests ein Fänger statt fetch.
     fernHolen = fetch,
+    // Online-Terminbuchung: Mail an Kunden über das Postfach des Betriebs (in Tests ein Fänger) und Mindestzeit zum Ausfüllen.
+    buchungPost,
+    buchungMindestMs = 3000,
+    // Anrufe: CLOUDFLARE_TURN_* (turn.mjs); in Tests eigene Werte und ein Fänger statt fetch, kürzere Fristen.
+    turnUmgebung = process.env,
+    turnHolen = fetch,
+    rtcFristen = {},
   } = {},
 ) {
   const zahlungsweg = erstelleZahlung(speicher.speicherOrt ?? ordner);
@@ -321,6 +401,9 @@ export function erstelleDienst(
     return letzteBasis;
   };
   const mailWeg = erstelleMail({ ordner: speicher.speicherOrt ?? ordner, helfer: mailHelfer });
+  // Nach erstelleMail: liest denselben Schlüssel (mail-schluessel.bin) für die Postfächer des Betriebs.
+  const buchungsPost = buchungPost ?? erstelleBuchungsPost({ ordner: speicher.speicherOrt ?? ordner, helfer: mailHelfer });
+  const buchungsGeheim = erstelleGeheim(speicher.speicherOrt ?? ordner, 'buchung-schluessel.bin');
   const abos = erstelleAbos({ ordner: speicher.speicherOrt ?? ordner, umgebung: aboUmgebung, holen: aboHolen });
   const postfach = erstellePostfach({ ordner: speicher.speicherOrt ?? ordner, senden, basis: () => letzteBasis, speicher, abos, umgebung: postfachUmgebung });
   /** Stand eines Betriebs: laufendes Store-Abo vor Testbetrieb, sonst das letzte Abo. */
@@ -362,6 +445,9 @@ export function erstelleDienst(
   // Touren: Orte der Stopps (eigene Adressdatei) und Fahrzeiten (openrouteservice, wenn MONTIX_ORS_KEY gesetzt).
   const ortung = erstelleOrtung({ holen: adresseHolen });
   const partner = erstellePartner({ speicher, holen: fernHolen });
+  const turn = erstelleTurn({ umgebung: turnUmgebung, holen: turnHolen });
+  // Anrufe: dieselbe AVV-Regel wie /kollegen (Privatkonten kommen gar nicht so weit, rtc.mjs).
+  const rtc = erstelleRtc({ speicher, push, vertragOk: (wer) => !vertragPflicht || speicher.vertrag(wer.db)?.fassung === VERTRAG_FASSUNG, ...rtcFristen });
   const server = createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') return antwort(res, 204);
@@ -465,6 +551,9 @@ export function erstelleDienst(
 
       // Objektraum: Seite eines Teilnehmers (andere Firma, Auftraggeber) — siehe raeume.mjs.
       if (pfad.startsWith('/objekt/') && (await raeume.oeffentlich(speicher, req, res, pfad, url, () => basisVon(req)))) return;
+
+      // Online-Terminbuchung: Buchungsseite des Betriebs und eigene Buchung des Kunden — siehe terminbuchung.mjs.
+      if ((pfad.startsWith('/buchen/') || pfad.startsWith('/gebucht/')) && (await buchungOeffentlich(speicher, req, res, pfad, url, { push, post: buchungsPost, basis: basisVon(req), geheim: buchungsGeheim, mindestMs: buchungMindestMs }))) return;
 
       // Kundenportal: Seite des Kunden — siehe portal.mjs.
       if (pfad.startsWith('/kunde/') && (await portalOeffentlich(speicher, req, res, pfad, url, push, { basis: basisVon(req), zahlung: zahlungsweg }))) return;
@@ -594,6 +683,15 @@ export function erstelleDienst(
         });
       }
 
+      // Die eigene Telefonnummer pflegen (für den Anruf-Knopf der Kollegen). Jede Person im Betrieb,
+      // auch Fremdfahrer; nicht Angehörige (Empfänger) und Privatkonten, die haben keine Kollegen.
+      if (req.method === 'POST' && pfad === '/ich/telefon') {
+        if (wer.mitarbeiter.rolle === 'empfaenger' || wer.betrieb.art === 'privat') throw new Fehler(403, 'Nur für Personen im Betrieb');
+        const { telefon } = await koerper(req);
+        if (telefon !== undefined && telefon !== null && typeof telefon !== 'string') throw new Fehler(400, 'telefon ist ein Text');
+        return antwort(res, 200, { telefon: speicher.eigeneTelefon(wer.db, wer.mitarbeiter.id, telefon) });
+      }
+
       if (req.method === 'POST' && pfad === '/vertrag') {
         if (wer.mitarbeiter.rolle !== 'verwalter') throw new Fehler(403, 'Zustimmen kann nur ein Verwalter des Betriebs');
         const { fassung } = await koerper(req);
@@ -644,7 +742,7 @@ export function erstelleDienst(
       // Fremdfahrer (Subunternehmer, ohne eigene Lizenz): nur Touren, Abgleich (gefiltert), Nachrichten, Push.
       // Partnerbetriebe (Rolle 'partner', Verbund Server zu Server) genauso, dazu /ich für die Prüfung.
       const gastRolle = wer.mitarbeiter.rolle === 'fremdfahrer' || wer.mitarbeiter.rolle === 'partner';
-      if (gastRolle && !(pfad === '/abgleich' || pfad === '/ich' || pfad.startsWith('/touren/') || pfad === '/touren' || pfad.startsWith('/push/') || pfad.startsWith('/nachricht') || pfad === '/kollegen')) {
+      if (gastRolle && !(pfad === '/abgleich' || pfad === '/ich' || pfad.startsWith('/touren/') || pfad === '/touren' || pfad.startsWith('/push/') || pfad.startsWith('/nachricht') || pfad === '/kollegen' || pfad === '/rtc/ice-servers')) {
         throw new Fehler(403, 'Fremdfahrer sehen nur ihre Touren.');
       }
 
@@ -673,7 +771,7 @@ export function erstelleDienst(
 
       // Auch Einladungen erst nach Zustimmung: Sonst könnte ein Betrieb Geräte anmelden und
       // (etwa über die Alleinarbeit, die bewusst ausgenommen ist) Daten verarbeiten, ohne je zuzustimmen.
-      const datenweg = pfad === '/abgleich' || pfad === '/ausweis' || pfad.startsWith('/mail/') || pfad === '/nummer' || pfad.startsWith('/nachricht') || pfad === '/kollegen' || pfad === '/einladung' || pfad === '/empfaenger/einladung' || pfad.startsWith('/freigabe') || pfad === '/raeume' || pfad === '/raum' || pfad.startsWith('/raum/') || pfad.startsWith('/termin/') || (pfad.startsWith('/kasse/') && pfad !== '/kasse/status');
+      const datenweg = pfad === '/abgleich' || pfad === '/ausweis' || pfad.startsWith('/mail/') || pfad === '/nummer' || pfad.startsWith('/nachricht') || pfad === '/kollegen' || pfad === '/einladung' || pfad === '/empfaenger/einladung' || pfad.startsWith('/freigabe') || pfad === '/raeume' || pfad === '/raum' || pfad.startsWith('/raum/') || pfad.startsWith('/termin/') || pfad === '/buchung' || pfad.startsWith('/buchung/') || (pfad.startsWith('/kasse/') && pfad !== '/kasse/status');
       // Privatkonten sind keine Betriebe — dort gibt es keine Auftragsverarbeitung, also keinen AVV.
       if (vertragPflicht && datenweg && wer.betrieb.art !== 'privat' && vertrag?.fassung !== VERTRAG_FASSUNG) {
         throw new Fehler(451, 'Der Betrieb hat dem Vertrag zur Auftragsverarbeitung noch nicht zugestimmt. Ein Verwalter erledigt das unter Einstellungen → Abgleich.');
@@ -808,6 +906,15 @@ export function erstelleDienst(
         throw e;
       }
 
+      // Online-Terminbuchung (Betrieb) — siehe terminbuchung.mjs.
+      try {
+        const bw = buchungWeg({ speicher, methode: req.method, pfad, url, wer, koerper: () => koerper(req), basis: basisVon(req), push, post: buchungsPost });
+        if (bw !== undefined) return antwort(res, 200, await bw);
+      } catch (e) {
+        if (e instanceof BuchungFehler) throw new Fehler(e.status, e.message);
+        throw e;
+      }
+
       // Push-Token dieses Geräts — siehe push.mjs.
       const pw = pushWeg(req.method, pfad, wer, () => koerper(req), hash(token));
       if (pw !== undefined) {
@@ -827,9 +934,14 @@ export function erstelleDienst(
         throw e;
       }
 
+      // Anrufe in Montix: Zugangsdaten für STUN/TURN, kurzlebig (turn.mjs). Klingeln und Vermittlung über den WebSocket /rtc.
+      if (req.method === 'GET' && pfad === '/rtc/ice-servers') return antwort(res, 200, await turn.iceServers());
+
       // Nachrichten zwischen Mitarbeitern — siehe nachrichten.mjs.
       try {
-        const nachPost = (ziele, von, text) => void push(tokensVon(wer.db, ziele).map((t) => pushNachricht(t, `Nachricht von ${von}`, text)));
+        // ort (Vorgang, Gruppe, Erwähnung): eigener Titel und Ziel in der App; sonst wie bisher.
+        const nachPost = (ziele, von, text, ort = {}) =>
+          void push(tokensVon(wer.db, ziele).map((t) => pushNachricht(t, ort.titel ?? `Nachricht von ${von}`, text, false, ort.url ?? '/nachrichten')));
         const n = await nachrichtenweg(req.method, pfad, url, wer, () => koerper(req), nachPost);
         if (n !== undefined) return antwort(res, 200, n);
       } catch (e) {
@@ -851,10 +963,14 @@ export function erstelleDienst(
         const person = { ...wer.mitarbeiter, bereiche: wer.roh?.bereiche ?? null };
         const erlaubt = erlaubte(pruefeAenderungen(aenderungen), person, wer.db);
         const antraege = antragsStand(wer.db, erlaubt);
+        const termine = terminStand(wer.db, erlaubt);
         const ergebnis = speicher.schreiben(wer.db, wer.mitarbeiter.id, erlaubt);
         if (antraege.size)
           for (const n of antragsMitteilungen(wer.db, antraege, wer.mitarbeiter.id))
             void push(tokensVon(wer.db, n.ziele).map((t) => pushNachricht(t, n.titel, n.text, false, '/zeiten', 'arbeitszeit')));
+        if (termine.size)
+          for (const n of terminMitteilungen(wer.db, termine, wer.mitarbeiter.id))
+            void push(tokensVon(wer.db, n.ziele).map((t) => pushNachricht(t, n.titel, n.text, false, n.termin ? `/calendar/${n.termin}` : '/calendar', 'termine')));
         return antwort(res, 200, ergebnis);
       }
 
@@ -964,6 +1080,7 @@ export function erstelleDienst(
         abgelaufeneAufraeumen(b.db);
         raeume.aufraeumen(b.db);
         termineAufraeumen(b.db);
+        buchungenAufraeumen(b.db);
       } catch (e) {
         console.error('Aufräumen', b.id, e);
       }
@@ -994,6 +1111,15 @@ export function erstelleDienst(
     t.unref?.();
     server.on('close', () => clearInterval(t));
   }
+  // WebSocket für die Anrufe (rtc.mjs). Alles andere, was ein Upgrade will, bekommt 404.
+  server.on('upgrade', (req, socket, head) => {
+    const pfad = new URL(req.url ?? '/', 'http://x').pathname.replace(/^\/montix(?=\/)/, '');
+    if (pfad === '/rtc') return rtc.upgrade(req, socket, head);
+    socket.on('error', () => {});
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  });
+  server.on('close', () => rtc.schliessen());
+  server.rtc = rtc;
   server.pruefeAlarme = pruefeAlarme;
   server.partnerWeiterleiten = partner.weiterleiten;
   server.aufraeumen = aufraeumen;

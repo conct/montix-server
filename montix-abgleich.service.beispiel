@@ -13,6 +13,8 @@ Environment=MONTIX_DATEN=/opt/montix-server/daten
 Environment=PORT=8790
 Environment=MONTIX_OEFFENTLICH=https://montix.ihre-firma.de
 Environment="MONTIX_ABSENDER=Montix <montix@ihre-firma.de>"
+# Anrufe im Mobilfunk: TURN-Zugang in eine Datei nur für diesen Dienst (siehe README, „Anrufe“)
+#EnvironmentFile=-/opt/montix-server/turn.env
 ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning index.mjs
 Restart=on-failure
 RestartSec=5

@@ -315,6 +315,17 @@ def senden(k: dict, a: dict) -> dict:
         msg["In-Reply-To"] = a["antwortAuf"]
         msg["References"] = a.get("referenzen") or a["antwortAuf"]
     msg.set_content(a.get("text") or "")
+    # Gestaltete Fassung (Beleg im Briefpapier): multipart/alternative aus Text und HTML; Bilder (Logo)
+    # hängen am HTML als multipart/related mit Content-ID, inline und ohne Dateiname — kein Anhang.
+    if a.get("html"):
+        msg.add_alternative(a["html"], subtype="html")
+        html_teil = msg.get_payload()[1]
+        for e in a.get("eingebettet") or []:
+            haupt, _, unter = (e.get("typ") or "").partition("/")
+            cid = re.sub(r"[^A-Za-z0-9.@_-]", "", e.get("cid") or "")
+            if haupt != "image" or unter not in ("png", "jpeg", "gif") or not cid:
+                continue
+            html_teil.add_related(b64decode(e["daten"]), maintype="image", subtype=unter, cid=f"<{cid}>", disposition="inline")
     for d in a.get("anhaenge", []):
         haupt, _, unter = (d.get("typ") or "application/octet-stream").partition("/")
         msg.add_attachment(b64decode(d["daten"]), maintype=haupt, subtype=unter or "octet-stream", filename=d.get("name") or "anhang")

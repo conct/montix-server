@@ -70,6 +70,25 @@ test('Postfach je Mitarbeiter: einrichten, Passwort nie zurück, anderer sieht e
   r = await rufe('/mail/senden', { token: a.token, body: { an: 'kunde@example.org; zwei@example.org', betreff: 'Angebot', text: 'Guten Tag' } });
   assert.equal(r.status, 200, JSON.stringify(r.daten));
   assert.deepEqual(auftraege.at(-1).an, ['kunde@example.org', 'zwei@example.org']);
+  assert.equal(auftraege.at(-1).html, undefined, 'ohne HTML nur Text');
+
+  // Gestaltete Mail: HTML und Logo gehen an den Helfer; nur Bilder, Content-ID bereinigt.
+  r = await rufe('/mail/senden', {
+    token: a.token,
+    body: {
+      an: 'kunde@example.org',
+      betreff: 'Rechnung',
+      text: 'Guten Tag',
+      html: '<p>Guten Tag</p><img src="cid:logo@montix">',
+      eingebettet: [
+        { cid: 'logo@montix>\r\nX-Evil: 1', typ: 'image/png', daten: 'iVBORw0KGgo=' },
+        { cid: 'skript', typ: 'text/javascript', daten: 'YWxlcnQoMSk=' },
+      ],
+    },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.daten));
+  assert.match(auftraege.at(-1).html, /cid:logo@montix/);
+  assert.deepEqual(auftraege.at(-1).eingebettet, [{ cid: 'logo@montixX-Evil1', typ: 'image/png', daten: 'iVBORw0KGgo=' }]);
 
   // Ablehnung durch den Mailserver kommt als Meldung an.
   antwortVon = () => ({ ok: false, fehler: 'Anmeldung am Posteingangsserver abgelehnt' });
