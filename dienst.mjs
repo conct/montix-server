@@ -116,7 +116,7 @@ function pruefeAenderungen(liste) {
  * hinge ein Gerät mit einem verbotenen Eintrag bei jedem Abgleich fest.
  */
 // `briefbogen`: eigenes Briefpapier als Hintergrund der Beleg-PDFs (src/features/company/briefbogen.ts).
-const FIRMA_ROH = ['firma', 'logo', 'farben', 'briefbogen'];
+const FIRMA_ROH = ['firma', 'logo', 'farben', 'briefbogen', 'pruefprofile'];
 
 /**
  * Warenwirtschaft (src/features/abgleich/rechte.ts): Lieferanten pflegt, wer „Einkauf“ darf
