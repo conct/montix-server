@@ -42,6 +42,7 @@ import { erstelleZahlung, ZahlFehler } from './zahlung.mjs';
 import { erstelleBmf } from './bmf.mjs';
 import { erstelleKurse } from './kurse.mjs';
 import { erstelleKasse, hatRecht, KassenDatei, KassenFehler } from './kasse.mjs';
+import { ekFiltern, ekWiederherstellen } from './ek.mjs';
 import { fehlerMelden } from './fehler.mjs';
 import { adresseInfo, erstelleAdresssuche } from './adresse.mjs';
 import { darfDispo, erstelleOrtung, fuerFremdfahrer, lagekarteSeite, sendungSeite, TourFehler, tourenWeg } from './touren.mjs';
@@ -953,15 +954,18 @@ export function erstelleDienst(
         const seit = Number(url.searchParams.get('seit') ?? 0);
         if (!Number.isInteger(seit) || seit < 0) throw new Fehler(400, 'seit muss eine Zahl sein');
         const gelesen = speicher.lesen(wer.db, seit);
-        if (wer.mitarbeiter.rolle === 'fremdfahrer' || wer.mitarbeiter.rolle === 'partner') return antwort(res, 200, fuerFremdfahrer(gelesen, wer.mitarbeiter.id, wer.db));
-        return antwort(res, 200, zeitenFiltern(gelesen, { ...wer.mitarbeiter, bereiche: wer.roh?.bereiche ?? null }));
+        const ich = { ...wer.mitarbeiter, bereiche: wer.roh?.bereiche ?? null };
+        // Einkaufspreise nur mit dem Recht „Einkaufspreise“ (ek.mjs)
+        if (wer.mitarbeiter.rolle === 'fremdfahrer' || wer.mitarbeiter.rolle === 'partner') return antwort(res, 200, ekFiltern(fuerFremdfahrer(gelesen, wer.mitarbeiter.id, wer.db), ich));
+        return antwort(res, 200, ekFiltern(zeitenFiltern(gelesen, ich), ich));
       }
 
       if (req.method === 'POST' && pfad === '/abgleich') {
         const { aenderungen } = await koerper(req);
         // Mit den Freigaben der Person (bereiche), für die Rechte der Warenwirtschaft.
         const person = { ...wer.mitarbeiter, bereiche: wer.roh?.bereiche ?? null };
-        const erlaubt = erlaubte(pruefeAenderungen(aenderungen), person, wer.db);
+        // Wer keine Einkaufspreise sieht, sendet sie nicht mit — die gespeicherten bleiben (ek.mjs).
+        const erlaubt = ekWiederherstellen(erlaubte(pruefeAenderungen(aenderungen), person, wer.db), person, wer.db);
         const antraege = antragsStand(wer.db, erlaubt);
         const termine = terminStand(wer.db, erlaubt);
         const ergebnis = speicher.schreiben(wer.db, wer.mitarbeiter.id, erlaubt);

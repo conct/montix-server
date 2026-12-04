@@ -1630,3 +1630,53 @@ test('Kundenportal: Beleg in fremder Währung zeigt sie an', async () => {
   assert.ok(seite.includes('1.234,50 CHF'), 'Franken als Code');
   assert.ok(seite.includes('10,00 €') && !seite.includes('<script>'), 'ungültige Währung fällt auf Euro zurück');
 });
+
+test('Einkaufspreise nur mit dem Recht „Einkaufspreise“; ohne es bleiben sie beim Zurückschreiben erhalten', async () => {
+  const chef = await geraet('Erna', 'verwalter');
+  const ek = await geraet('Elke', 'mitarbeiter');
+  const ohne = await geraet('Otto', 'mitarbeiter');
+  const rechte = (wer, bereiche) => rufe('/mitarbeiter/rechte', { token: chef.token, body: { id: wer.mitarbeiter.id, bereiche } });
+  assert.equal((await rechte(ek, ['articles', 'recht:einkaufspreise'])).status, 200);
+  assert.equal((await rechte(ohne, ['articles', 'reports', 'recht:lager'])).status, 200);
+
+  const artikel = (s, bezug) => ({ sammlung: 'artikel', id: 'A-ek', geaendert: t(s), inhalt: { id: 'A-ek', name: 'Bier', bezug, createdAt: t(1), updatedAt: t(s) } });
+  const bericht = (s, positionen) => ({ sammlung: 'berichte', id: 'R-ek', geaendert: t(s), inhalt: { id: 'R-ek', positionen, createdAt: t(1), updatedAt: t(s) } });
+  const zug = { sammlung: 'lager', id: 'lb_ek_1', geaendert: t(10), inhalt: { id: 'lb_ek_1', artikelId: 'A-ek', art: 'entnahme', menge: 2, ek: 0.6, zeit: t(10), updatedAt: t(10) } };
+  let r = await rufe('/abgleich', {
+    token: chef.token,
+    body: { aenderungen: [artikel(10, [{ lieferantId: 'L1', ek: 12 }, { lieferantId: 'L2', ek: 13 }]), bericht(10, [{ id: 'p1', name: 'Bier', ek: 0.6 }]), zug] },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.daten));
+
+  const lies = async (wer) => {
+    const liste = [];
+    for (let seit = 0, mehr = true; mehr; ) {
+      const d = (await rufe(`/abgleich?seit=${seit}`, { token: wer.token })).daten;
+      liste.push(...d.aenderungen);
+      ({ mehr } = d);
+      seit = d.rev;
+    }
+    const von = (s, id) => liste.filter((a) => a.sammlung === s && a.id === id).at(-1)?.inhalt;
+    return { a: von('artikel', 'A-ek'), b: von('berichte', 'R-ek'), l: von('lager', 'lb_ek_1') };
+  };
+  // Ohne Recht: keine Preise; mit Recht und als Verwalter: alle
+  const o = await lies(ohne);
+  assert.deepEqual(o.a.bezug, [{ lieferantId: 'L1' }, { lieferantId: 'L2' }]);
+  assert.equal(o.b.positionen[0].ek, undefined);
+  assert.equal(o.l.ek, undefined);
+  assert.equal(o.l.menge, 2);
+  assert.equal((await lies(ek)).a.bezug[0].ek, 12);
+  assert.equal((await lies(chef)).l.ek, 0.6);
+
+  // Ohne Recht zurückgeschrieben (Name geändert, Lieferant L2 entfernt, Position dazu): Preise bleiben, wo der Eintrag bleibt
+  r = await rufe('/abgleich', { token: ohne.token, body: { aenderungen: [artikel(20, [{ lieferantId: 'L1' }]), bericht(20, [{ id: 'p1', name: 'Bier' }, { id: 'p2', name: 'Wasser' }])] } });
+  assert.equal(r.status, 200, JSON.stringify(r.daten));
+  const c = await lies(chef);
+  assert.deepEqual(c.a.bezug, [{ lieferantId: 'L1', ek: 12 }]);
+  assert.deepEqual(c.b.positionen, [{ id: 'p1', name: 'Bier', ek: 0.6 }, { id: 'p2', name: 'Wasser' }]);
+
+  // Mit Recht darf man den Preis ändern und löschen
+  r = await rufe('/abgleich', { token: ek.token, body: { aenderungen: [artikel(30, [{ lieferantId: 'L1', ek: 12.6 }])] } });
+  assert.equal(r.status, 200);
+  assert.deepEqual((await lies(chef)).a.bezug, [{ lieferantId: 'L1', ek: 12.6 }]);
+});
