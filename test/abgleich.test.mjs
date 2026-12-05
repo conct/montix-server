@@ -1680,3 +1680,26 @@ test('Einkaufspreise nur mit dem Recht „Einkaufspreise“; ohne es bleiben sie
   assert.equal(r.status, 200);
   assert.deepEqual((await lies(chef)).a.bezug, [{ lieferantId: 'L1', ek: 12.6 }]);
 });
+
+test('Einkaufspreis zur Zeit des Abgangs: Geräte ohne das Recht kennen ihn nicht, der Server trägt ihn ein', async () => {
+  const chef = await geraet('Gerda', 'verwalter');
+  const ohne = await geraet('Gustav', 'mitarbeiter');
+  assert.equal((await rufe('/mitarbeiter/rechte', { token: chef.token, body: { id: ohne.mitarbeiter.id, bereiche: ['articles', 'reports', 'recht:lager'] } })).status, 200);
+  const artikel = { sammlung: 'artikel', id: 'A-kiste', geaendert: t(40), inhalt: { id: 'A-kiste', name: 'Bier', gebinde: [{ id: 'k', menge: 20 }], bezug: [{ lieferantId: 'L', gebindeId: 'k', ek: 12 }], createdAt: t(40), updatedAt: t(40) } };
+  assert.equal((await rufe('/abgleich', { token: chef.token, body: { aenderungen: [artikel] } })).status, 200);
+  const ab = { sammlung: 'lager', id: 'lb_g_1', geaendert: t(41), inhalt: { id: 'lb_g_1', artikelId: 'A-kiste', art: 'entnahme', menge: 3, zeit: t(41), updatedAt: t(41) } };
+  const zu = { sammlung: 'lager', id: 'lb_g_2', geaendert: t(41), inhalt: { id: 'lb_g_2', artikelId: 'A-kiste', art: 'eingang', menge: 3, zeit: t(41), updatedAt: t(41) } };
+  const bericht = { sammlung: 'berichte', id: 'R-g', geaendert: t(41), inhalt: { id: 'R-g', positionen: [{ id: 'p', artikelId: 'A-kiste', name: 'Bier', menge: 2 }, { id: 'f', name: 'Frei', menge: 1 }], createdAt: t(41), updatedAt: t(41) } };
+  assert.equal((await rufe('/abgleich', { token: ohne.token, body: { aenderungen: [ab, zu, bericht] } })).status, 200);
+  const alle = [];
+  for (let seit = 0, mehr = true; mehr; ) {
+    const d = (await rufe(`/abgleich?seit=${seit}`, { token: chef.token })).daten;
+    alle.push(...d.aenderungen);
+    ({ mehr } = d);
+    seit = d.rev;
+  }
+  const von = (s, id) => alle.filter((a) => a.sammlung === s && a.id === id).at(-1)?.inhalt;
+  assert.equal(von('lager', 'lb_g_1').ek, 0.6, '12 € je Kiste zu 20 → 0,60 € je Flasche');
+  assert.equal(von('lager', 'lb_g_2').ek, undefined, 'Zugang ohne EK');
+  assert.deepEqual(von('berichte', 'R-g').positionen.map((p) => p.ek), [0.6, undefined]);
+});

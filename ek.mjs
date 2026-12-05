@@ -55,6 +55,32 @@ export function ekBewahren(sammlung, neu, alt) {
   return neu;
 }
 
+/** Basiseinheiten je Gebinde, auch verschachtelt (Kiste in Palette) — wie faktorVon in src/features/articles/einheiten.ts. */
+function faktorVon(a, gebindeId) {
+  let faktor = 1;
+  let id = gebindeId;
+  const gesehen = new Set();
+  while (id) {
+    if (gesehen.has(id)) return 1;
+    gesehen.add(id);
+    const g = Array.isArray(a?.gebinde) ? a.gebinde.find((x) => x?.id === id) : undefined;
+    if (!g || !(g.menge > 0)) return gebindeId === id ? 1 : faktor;
+    faktor *= g.menge;
+    id = g.in;
+  }
+  return Math.round(faktor * 1000) / 1000;
+}
+
+/** Einkaufspreis je Basiseinheit beim Hauptlieferanten (erster Bezug mit Preis) — wie ekJeBasis in der App. */
+export function ekJeBasis(a) {
+  const b = Array.isArray(a?.bezug) ? a.bezug.find((x) => typeof x?.ek === 'number') : undefined;
+  if (!b) return null;
+  const ek = b.ek / faktorVon(a, b.gebindeId);
+  return Number.isFinite(ek) ? Math.round(ek * 10000) / 10000 : null;
+}
+
+const ABGANG = new Set(['entnahme', 'verbrauch', 'verkauf']);
+
 /** Lesen: die Änderungen ohne Einkaufspreise, wenn die Person sie nicht sehen darf. */
 export function ekFiltern(ergebnis, m) {
   if (darfEk(m)) return ergebnis;
@@ -68,16 +94,40 @@ export function ekFiltern(ergebnis, m) {
 export function ekWiederherstellen(liste, m, db) {
   if (darfEk(m) || !db) return liste;
   const lies = db.prepare('select inhalt from daten where sammlung = ? and id = ?');
+  const json = (z) => {
+    try {
+      return z ? JSON.parse(z.inhalt) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  // Das Gerät ohne Recht kennt den Einkaufspreis nicht: neue Abgänge und neue Berichtspositionen
+  // bekommen ihn hier, damit die Nachkalkulation mit dem Preis des Tages rechnet (EK zur Zeit des Einbaus).
+  const artikel = new Map();
+  const ekVon = (id) => {
+    if (!id) return null;
+    if (!artikel.has(id)) artikel.set(id, ekJeBasis(json(lies.get('artikel', id))));
+    return artikel.get(id);
+  };
   return liste.map((a) => {
     if (!EK_SAMMLUNGEN.includes(a.sammlung) || a.geloescht || !a.inhalt) return a;
-    const z = lies.get(a.sammlung, a.id);
-    if (!z) return a;
-    let alt;
-    try {
-      alt = JSON.parse(z.inhalt);
-    } catch {
-      return a;
+    const alt = json(lies.get(a.sammlung, a.id));
+    let inhalt = alt ? ekBewahren(a.sammlung, a.inhalt, alt) : a.inhalt;
+    if (a.sammlung === 'lager' && !alt && ABGANG.has(inhalt.art) && typeof inhalt.ek !== 'number') {
+      const ek = ekVon(inhalt.artikelId);
+      if (ek !== null) inhalt = { ...inhalt, ek };
     }
-    return { ...a, inhalt: ekBewahren(a.sammlung, a.inhalt, alt) };
+    if (a.sammlung === 'berichte' && Array.isArray(inhalt.positionen)) {
+      const bekannt = new Set((Array.isArray(alt?.positionen) ? alt.positionen : []).map((p) => p?.id));
+      inhalt = {
+        ...inhalt,
+        positionen: inhalt.positionen.map((p) => {
+          if (!p?.artikelId || typeof p.ek === 'number' || bekannt.has(p.id)) return p;
+          const ek = ekVon(p.artikelId);
+          return ek === null ? p : { ...p, ek };
+        }),
+      };
+    }
+    return inhalt === a.inhalt ? a : { ...a, inhalt };
   });
 }
