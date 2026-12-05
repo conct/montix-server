@@ -10,13 +10,20 @@
  *   lager         ek                     (EK zur Zeit des Abgangs)
  *   berichte      positionen[].ek        (EK beim ersten Speichern)
  *   bestellungen  positionen[].ek        (EK je Bestellgebinde)
+ *   belege        positionen[].kalk      (Positionskalkulation: Lohnminuten, Material-EK, Fremdleistung)
  */
 import { hatRecht } from './kasse.mjs';
 
 export const RECHT_EK = 'recht:einkaufspreise';
-export const EK_SAMMLUNGEN = ['artikel', 'lager', 'berichte', 'bestellungen'];
+export const EK_SAMMLUNGEN = ['artikel', 'lager', 'berichte', 'bestellungen', 'belege'];
 
 export const darfEk = (m) => m.rolle === 'verwalter' || hatRecht(m, RECHT_EK);
+
+const ohneKalk = (o) => {
+  if (!o || typeof o !== 'object' || !('kalk' in o)) return o;
+  const { kalk: _kalk, ...rest } = o;
+  return rest;
+};
 
 const ohneEk = (o) => {
   if (!o || typeof o !== 'object' || !('ek' in o)) return o;
@@ -30,6 +37,7 @@ export function ekEntfernen(sammlung, inhalt) {
   if (sammlung === 'artikel') return Array.isArray(inhalt.bezug) ? { ...inhalt, bezug: inhalt.bezug.map(ohneEk) } : inhalt;
   if (sammlung === 'lager') return ohneEk(inhalt);
   if (sammlung === 'berichte' || sammlung === 'bestellungen') return Array.isArray(inhalt.positionen) ? { ...inhalt, positionen: inhalt.positionen.map(ohneEk) } : inhalt;
+  if (sammlung === 'belege') return Array.isArray(inhalt.positionen) ? { ...inhalt, positionen: inhalt.positionen.map(ohneKalk) } : inhalt;
   return inhalt;
 }
 
@@ -51,6 +59,11 @@ export function ekBewahren(sammlung, neu, alt) {
     if (!Array.isArray(neu.positionen)) return neu;
     const je = new Map((Array.isArray(alt.positionen) ? alt.positionen : []).map((p) => [p?.id, p]));
     return { ...neu, positionen: neu.positionen.map((p) => mit(p, je.get(p?.id))) };
+  }
+  if (sammlung === 'belege') {
+    if (!Array.isArray(neu.positionen)) return neu;
+    const je = new Map((Array.isArray(alt.positionen) ? alt.positionen : []).map((p) => [p?.id, p]));
+    return { ...neu, positionen: neu.positionen.map((p) => (p && je.get(p.id)?.kalk && !p.kalk ? { ...p, kalk: je.get(p.id).kalk } : p)) };
   }
   return neu;
 }

@@ -1703,3 +1703,27 @@ test('Einkaufspreis zur Zeit des Abgangs: Geräte ohne das Recht kennen ihn nich
   assert.equal(von('lager', 'lb_g_2').ek, undefined, 'Zugang ohne EK');
   assert.deepEqual(von('berichte', 'R-g').positionen.map((p) => p.ek), [0.6, undefined]);
 });
+
+test('Positionskalkulation am Beleg nur mit dem Recht „Einkaufspreise“; ohne es bleibt sie beim Zurückschreiben erhalten', async () => {
+  const chef = await geraet('Hanna', 'verwalter');
+  const ohne = await geraet('Heinz', 'mitarbeiter');
+  assert.equal((await rufe('/mitarbeiter/rechte', { token: chef.token, body: { id: ohne.mitarbeiter.id, bereiche: ['belege'] } })).status, 200);
+  const beleg = (s, positionen) => ({ sammlung: 'belege', id: 'AN-k', geaendert: t(s), inhalt: { id: 'AN-k', art: 'angebot', status: 'entwurf', positionen, createdAt: t(50), updatedAt: t(s) } });
+  assert.equal((await rufe('/abgleich', { token: chef.token, body: { aenderungen: [beleg(50, [{ id: 'p', name: 'Fliesen', unitPrice: 40, kalk: { lohnMin: 30, material: 12 } }])] } })).status, 200);
+  const lies = async (wer) => {
+    const alle = [];
+    for (let seit = 0, mehr = true; mehr; ) {
+      const d = (await rufe(`/abgleich?seit=${seit}`, { token: wer.token })).daten;
+      alle.push(...d.aenderungen);
+      ({ mehr } = d);
+      seit = d.rev;
+    }
+    return alle.filter((a) => a.sammlung === 'belege' && a.id === 'AN-k').at(-1)?.inhalt;
+  };
+  assert.equal((await lies(ohne)).positionen[0].kalk, undefined);
+  assert.equal((await lies(ohne)).positionen[0].unitPrice, 40, 'Preis sieht jeder');
+  // Ohne Recht den Preis geändert und eine Position dazu: Kalkulation der alten Position bleibt
+  assert.equal((await rufe('/abgleich', { token: ohne.token, body: { aenderungen: [beleg(51, [{ id: 'p', name: 'Fliesen', unitPrice: 45 }, { id: 'q', name: 'Fugen', unitPrice: 5 }])] } })).status, 200);
+  const c = await lies(chef);
+  assert.deepEqual(c.positionen, [{ id: 'p', name: 'Fliesen', unitPrice: 45, kalk: { lohnMin: 30, material: 12 } }, { id: 'q', name: 'Fugen', unitPrice: 5 }]);
+});
