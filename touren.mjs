@@ -180,7 +180,10 @@ function anschriftOrt(s) {
   return ortVon({ strasse: a.line1 ?? '', plz: a.postalCode ?? a.plz ?? '', ort: a.city ?? a.ort ?? '', land: a.countryCode ?? undefined });
 }
 
-export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONTIX_ORS_KEY } = {}) {
+// Seit 24.11.2026 antwortet api.openrouteservice.org nur noch mit 410; der Dienst liegt jetzt unter api.heigit.org.
+const ORS_ADRESSE = 'https://api.heigit.org/openrouteservice';
+
+export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONTIX_ORS_KEY, orsAdresse = process.env.MONTIX_ORS_URL || ORS_ADRESSE } = {}) {
   async function geocode(_db, s) {
     const t = anschriftOrt(s);
     return t ? { lat: t.lat, lon: t.lon } : null;
@@ -200,7 +203,7 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
     const c = routenCache.get(k);
     if (c && Date.now() - c.zeit < 5 * 60_000) return c.sek;
     try {
-      const r = await holen('https://api.openrouteservice.org/v2/directions/driving-hgv', {
+      const r = await holen(`${orsAdresse}/v2/directions/driving-hgv`, {
         method: 'POST',
         headers: { authorization: orsSchluessel, 'content-type': 'application/json' },
         body: JSON.stringify({ coordinates: [[von.lon, von.lat], [nach.lon, nach.lat]] }),
