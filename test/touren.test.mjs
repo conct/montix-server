@@ -250,28 +250,51 @@ test('Nutzung für die Rechnung: Fahrzeuge je Kennzeichen, Fremdfahrer je Tour m
   assert.equal(n.summe, 27.94);
 });
 
-test('openrouteservice nur, wenn der Betrieb Lkw-Fahrzeiten eingeschaltet hat', async () => {
-  const db = speicher.oeffneBetrieb ? speicher.oeffneBetrieb(betrieb).db : speicher.alleBetriebe().find((b) => b.id === betrieb.id || b.id === betrieb)?.db;
-  assert.ok(db);
+test('openrouteservice nur mit Schalter des Betriebs und Schlüssel (eigener vor dem des Servers)', async () => {
+  const db = speicher.alleBetriebe().find((b) => b.id === betrieb).db;
   const rufe = [];
-  const holen = async (url, o) => (rufe.push({ url, o }), { ok: true, json: async () => ({ routes: [{ summary: { duration: 6000 } }] }) });
-  const ortung = erstelleOrtung({ holen, orsSchluessel: 'schluessel' });
+  const schluessel = 'eigener-schluessel-1234567890abcdef';
+  const holen = async (url, o) => (rufe.push({ url, o }), o.headers.authorization === 'falsch-falsch-falsch-falsch' ? { ok: false, status: 403, json: async () => ({}) } : { ok: true, status: 200, json: async () => ({ routes: [{ summary: { duration: 6000 } }] }) });
+  const ortung = erstelleOrtung({ holen, orsSchluessel: '' });
   const dd = { lat: 51.05, lon: 13.74 };
   const l = { lat: 51.34, lon: 12.37 };
-  // Ohne Einschalten: Schätzung, nichts geht hinaus
-  assert.equal(lkwFahrzeitenAn(db), false);
-  const geschaetzt = await ortung.fahrzeit(dd, l);
+  // Nichts eingeschaltet, kein Schlüssel: Schätzung
+  assert.equal(ortung.schluesselFuer(db), null);
+  const geschaetzt = await ortung.fahrzeit(dd, l, { schluessel: ortung.schluesselFuer(db) });
   assert.equal(rufe.length, 0);
   assert.ok(geschaetzt > 3600);
-  // Eingeschaltet: Anfrage an die neue Adresse, nur zwei Koordinatenpaare
+  // Falscher Schlüssel wird abgelehnt und nicht gespeichert
+  await assert.rejects(ortung.orsSetzen(db, 'falsch-falsch-falsch-falsch'), /kennt diesen Schlüssel nicht/);
+  assert.equal(ortung.orsStand(db).eigener, false);
+  // Eigener Schlüssel: Probeabfrage an die neue Adresse, dann gespeichert (verschlüsselt)
+  assert.deepEqual(await ortung.orsSetzen(db, schluessel), { eigener: true, server: false, an: false });
+  assert.equal(rufe.at(-1).url, 'https://api.heigit.org/openrouteservice/v2/directions/driving-hgv');
+  assert.doesNotMatch(db.prepare('select schluessel from ors_zugang').get().schluessel, /eigener-schluessel/);
+  // Schlüssel da, Schalter aus: immer noch nichts
+  assert.equal(ortung.schluesselFuer(db), null);
+  // Schalter an: eigener Schlüssel, nur zwei Koordinatenpaare
   speicher.schreiben(db, 'test', [{ sammlung: 'roh', id: 'firma', inhalt: { daten: JSON.stringify({ party: { name: 'Spedition Muster' }, lkwFahrzeiten: true }) }, geaendert: new Date().toISOString() }]);
   assert.equal(lkwFahrzeitenAn(db), true);
-  assert.equal(await ortung.fahrzeit(dd, l, { ors: lkwFahrzeitenAn(db) }), 6000);
-  assert.equal(rufe.length, 1);
-  assert.equal(rufe[0].url, 'https://api.heigit.org/openrouteservice/v2/directions/driving-hgv');
-  assert.deepEqual(JSON.parse(rufe[0].o.body), { coordinates: [[13.74, 51.05], [12.37, 51.34]] });
-  // Ohne Schlüssel am Server bleibt es bei der Schätzung, auch wenn der Betrieb es will
-  const ohne = erstelleOrtung({ holen, orsSchluessel: '' });
-  assert.equal(await ohne.fahrzeit(dd, l, { ors: true }), geschaetzt);
-  assert.equal(rufe.length, 1);
+  assert.equal(ortung.schluesselFuer(db), schluessel);
+  const n = rufe.length;
+  assert.equal(await ortung.fahrzeit(dd, l, { schluessel: ortung.schluesselFuer(db) }), 6000);
+  assert.equal(rufe.length, n + 1);
+  assert.equal(rufe.at(-1).o.headers.authorization, schluessel);
+  assert.deepEqual(JSON.parse(rufe.at(-1).o.body), { coordinates: [[13.74, 51.05], [12.37, 51.34]] });
+  // Eigener Server mit eigenem MONTIX_ORS_KEY: gilt, wenn der Betrieb keinen eigenen hat
+  const selbst = erstelleOrtung({ holen, orsSchluessel: 'server-schluessel-1234567890' });
+  await ortung.orsSetzen(db, null);
+  assert.equal(selbst.schluesselFuer(db), 'server-schluessel-1234567890');
+  assert.deepEqual(ortung.orsStand(db), { eigener: false, server: false, an: true });
+});
+
+test('Schlüssel für Lkw-Fahrzeiten hinterlegt nur ein Verwalter', async () => {
+  const { code } = speicher.einladen(betrieb, 'Fahrer Ors', 'mitarbeiter');
+  const f = await rufe('/anmelden', { body: { code, geraet: 'Fahrer Ors' } });
+  assert.equal((await rufe('/touren/ors', { token: f.daten.token })).status, 403);
+  const { code: c2 } = speicher.einladen(betrieb, 'Chef Ors', 'verwalter');
+  const v = await rufe('/anmelden', { body: { code: c2, geraet: 'Chef Ors' } });
+  const r = await rufe('/touren/ors', { token: v.daten.token });
+  assert.equal(r.status, 200);
+  assert.equal(r.daten.eigener, false);
 });

@@ -72,7 +72,7 @@ Geräte).
 | `MONTIX_PYTHON` | `python3` | Für das Postfach je Mitarbeiter (IMAP/SMTP über `mail-helfer.py`) |
 | `MONTIX_ADRESSEN` | `adressen/adressen.sqlite` | Adressdatei für Adressvorschläge und Orte der Tour-Stopps (siehe unten) |
 | `MONTIX_ADRESSEN_QUELLE` | `https://montix.feif.space/adressen/adressen.sqlite` | Woher `node verwalten.mjs adressen` die Datei holt |
-| `MONTIX_ORS_KEY` | leer | Touren: Lkw-Fahrzeiten über openrouteservice, nur für Betriebe, die „Lkw-Fahrzeiten“ in den Firmendaten eingeschaltet haben; sonst und ohne Schlüssel schätzt der Server aus der Luftlinie |
+| `MONTIX_ORS_KEY` | leer | Touren: gemeinsamer Schlüssel für openrouteservice. Gilt nur für Betriebe, die „Lkw-Fahrzeiten“ in den Firmendaten eingeschaltet und keinen eigenen Schlüssel hinterlegt haben (ein eigener geht vor); sonst schätzt der Server aus der Luftlinie |
 | `MONTIX_ORS_URL` | `https://api.heigit.org/openrouteservice` | Adresse von openrouteservice (die alte `api.openrouteservice.org` gibt es seit 24.11.2026 nicht mehr); für einen eigenen ORS-Server ändern |
 | `MONTIX_KARTE` | `karte/karte.pmtiles` | Kartendatei für die Touren-Karten (siehe unten) |
 | `MONTIX_DATEN_AUTO` | aus | `an`: neue Karten- und Adressdaten nachts selbst holen (sonst nur Hinweis) |

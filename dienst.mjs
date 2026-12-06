@@ -444,7 +444,7 @@ export function erstelleDienst(
   const adressZaehler = new Map();
   const adresseSuchen = erstelleAdresssuche();
   // Touren: Orte der Stopps (eigene Adressdatei) und Fahrzeiten (openrouteservice, wenn MONTIX_ORS_KEY gesetzt).
-  const ortung = erstelleOrtung({ holen: adresseHolen });
+  const ortung = erstelleOrtung({ holen: adresseHolen, ordner: speicher.speicherOrt ?? ordner });
   const partner = erstellePartner({ speicher, holen: fernHolen });
   const turn = erstelleTurn({ umgebung: turnUmgebung, holen: turnHolen });
   // Anrufe: dieselbe AVV-Regel wie /kollegen (Privatkonten kommen gar nicht so weit, rtc.mjs).

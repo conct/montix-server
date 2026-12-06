@@ -17,6 +17,7 @@
 // Ankunftszeit: Luftlinie × 1,3 bei Lkw-Durchschnitt, mit MONTIX_ORS_KEY über openrouteservice
 // (Profil driving-hgv) für den nächsten Abschnitt.
 
+import { erstelleGeheim } from './geheim.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 
 import { hatRecht } from './kasse.mjs';
@@ -196,7 +197,60 @@ export function lkwFahrzeitenAn(db) {
   }
 }
 
-export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONTIX_ORS_KEY, orsAdresse = process.env.MONTIX_ORS_URL || ORS_ADRESSE } = {}) {
+/** Eigener openrouteservice-Schlüssel des Betriebs (verschlüsselt in seiner Datei, verlässt den Server nie). */
+const orsTabelle = (db) => db.exec('create table if not exists ors_zugang (id text primary key, schluessel text not null, geaendert text not null)');
+
+/**
+ * Ortung und Fahrzeiten. openrouteservice nur, wenn der Betrieb „Lkw-Fahrzeiten“ eingeschaltet hat und es
+ * einen Schlüssel gibt: zuerst den eigenen des Betriebs (Firmendaten → Lkw-Fahrzeiten), sonst — nur auf
+ * einem selbst betriebenen Server — MONTIX_ORS_KEY. Auf dem Montix-Server ist MONTIX_ORS_KEY leer: Jeder
+ * Betrieb hat seinen eigenen Zugang bei HeiGIT (eigenes Kontingent, eigener Vertrag).
+ */
+export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONTIX_ORS_KEY, orsAdresse = process.env.MONTIX_ORS_URL || ORS_ADRESSE, ordner = ':memory:' } = {}) {
+  const geheim = erstelleGeheim(ordner, 'ors-schluessel.bin');
+  function eigenerSchluessel(db) {
+    try {
+      orsTabelle(db);
+      const z = db.prepare("select schluessel from ors_zugang where id = 'ors'").get();
+      return z ? geheim.entschluesseln(z.schluessel) : null;
+    } catch {
+      return null;
+    }
+  }
+  /** Schlüssel für die Fahrzeiten dieses Betriebs, oder null (dann Schätzung). */
+  function schluesselFuer(db) {
+    if (!lkwFahrzeitenAn(db)) return null;
+    return eigenerSchluessel(db) || orsSchluessel || null;
+  }
+  /** Stand für die Firmendaten: eigener Schlüssel hinterlegt? Hat der Server selbst einen? */
+  function orsStand(db) {
+    return { eigener: !!eigenerSchluessel(db), server: !!orsSchluessel, an: lkwFahrzeitenAn(db) };
+  }
+  /** Eigenen Schlüssel prüfen (Probeabfrage Dresden–Leipzig) und speichern; null entfernt ihn. */
+  async function orsSetzen(db, schluessel) {
+    orsTabelle(db);
+    if (schluessel === null) {
+      db.prepare("delete from ors_zugang where id = 'ors'").run();
+      return orsStand(db);
+    }
+    const k = typeof schluessel === 'string' ? schluessel.trim() : '';
+    if (k.length < 20 || k.length > 400 || /\s/.test(k)) throw new TourFehler(400, 'Das sieht nicht wie ein Schlüssel von openrouteservice aus.');
+    let r;
+    try {
+      r = await holen(`${orsAdresse}/v2/directions/driving-hgv`, {
+        method: 'POST',
+        headers: { authorization: k, 'content-type': 'application/json' },
+        body: JSON.stringify({ coordinates: [[13.7373, 51.0504], [12.3731, 51.3397]] }),
+      });
+    } catch {
+      throw new TourFehler(502, 'openrouteservice ist gerade nicht erreichbar. Bitte später noch einmal.');
+    }
+    if (r.status === 401 || r.status === 403) throw new TourFehler(400, 'openrouteservice kennt diesen Schlüssel nicht. Bitte im Dashboard bei HeiGIT nachsehen und den ganzen Schlüssel kopieren.');
+    if (!r.ok) throw new TourFehler(502, `openrouteservice antwortet mit Fehler ${r.status}. Bitte später noch einmal.`);
+    db.prepare("insert into ors_zugang values ('ors', ?, ?) on conflict (id) do update set schluessel = excluded.schluessel, geaendert = excluded.geaendert").run(geheim.verschluesseln(k), new Date().toISOString());
+    return orsStand(db);
+  }
+
   async function geocode(_db, s) {
     const t = anschriftOrt(s);
     return t ? { lat: t.lat, lon: t.lon } : null;
@@ -213,16 +267,16 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
    * (`lkwFahrzeiten` in den Firmendaten): Der Betrieb entscheidet, ob Positionen an HeiGIT gehen.
    */
   const routenCache = new Map();
-  async function fahrzeit(von, nach, { ors = false } = {}) {
+  async function fahrzeit(von, nach, { schluessel = null } = {}) {
     const schaetzung = (abstandM(von, nach) * UMWEG) / ((LKW_KMH * 1000) / 3600);
-    if (!orsSchluessel || !ors) return schaetzung;
+    if (!schluessel) return schaetzung;
     const k = [von.lat, von.lon, nach.lat, nach.lon].map((x) => x.toFixed(3)).join(',');
     const c = routenCache.get(k);
     if (c && Date.now() - c.zeit < 5 * 60_000) return c.sek;
     try {
       const r = await holen(`${orsAdresse}/v2/directions/driving-hgv`, {
         method: 'POST',
-        headers: { authorization: orsSchluessel, 'content-type': 'application/json' },
+        headers: { authorization: schluessel, 'content-type': 'application/json' },
         body: JSON.stringify({ coordinates: [[von.lon, von.lat], [nach.lon, nach.lat]] }),
       });
       const sek = r.ok ? (await r.json())?.routes?.[0]?.summary?.duration : null;
@@ -240,7 +294,7 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
    * erledigten Stopp) Abschnitt für Abschnitt, plus Standzeit an jedem Stopp davor.
    */
   async function ankunftszeiten(db, tour, st, letzte) {
-    const ors = lkwFahrzeitenAn(db);
+    const schluessel = schluesselFuer(db);
     const standzeit = (Number(tour.standzeitMin) > 0 ? Number(tour.standzeitMin) : STANDZEIT_MIN) * 60_000;
     const ergebnis = {};
     if (st.status === 'geplant' || st.status === 'fertig') return ergebnis;
@@ -260,7 +314,7 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
         continue;
       }
       if (!ort || !ziel) break;
-      uhr += (await fahrzeit(ort, ziel, { ors })) * 1000;
+      uhr += (await fahrzeit(ort, ziel, { schluessel })) * 1000;
       ergebnis[s.id] = new Date(uhr).toISOString();
       uhr += standzeit;
       ort = ziel;
@@ -268,7 +322,7 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
     return ergebnis;
   }
 
-  return { geocode, stoppOrt, fahrzeit, ankunftszeiten };
+  return { geocode, stoppOrt, fahrzeit, ankunftszeiten, schluesselFuer, orsStand, orsSetzen };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -335,6 +389,16 @@ export async function tourenWeg(methode, pfad, url, wer, koerper, basis, senden,
   const dispo = darfDispo(ich);
   // Eigene Tour: Disposition alle; Fahrer und Fremdfahrer ihre; Partnerbetriebe die ihnen übergebenen.
   const eigene = (tour) => tour && (dispo || tour.fahrerId === ich.id || tour.partnerId === ich.id);
+
+  // Lkw-Fahrzeiten: eigener openrouteservice-Schlüssel des Betriebs (Firmendaten, nur Verwalter).
+  if (pfad === '/touren/ors') {
+    if (wer.mitarbeiter.rolle !== 'verwalter') throw new TourFehler(403, 'Den Schlüssel für Lkw-Fahrzeiten hinterlegt nur ein Verwalter.');
+    if (methode === 'GET') return ortung.orsStand(db);
+    if (methode === 'POST') {
+      const k = (await koerper()) ?? {};
+      return ortung.orsSetzen(db, k.schluessel === null ? null : k.schluessel);
+    }
+  }
 
   if (methode === 'POST' && pfad === '/touren/ort') {
     const k = (await koerper()) ?? {};
