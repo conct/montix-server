@@ -183,6 +183,19 @@ function anschriftOrt(s) {
 // Seit 24.11.2026 antwortet api.openrouteservice.org nur noch mit 410; der Dienst liegt jetzt unter api.heigit.org.
 const ORS_ADRESSE = 'https://api.heigit.org/openrouteservice';
 
+/** Hat der Betrieb echte Lkw-Fahrzeiten (openrouteservice) eingeschaltet? Firmendaten, Rohwert `firma`. */
+export function lkwFahrzeitenAn(db) {
+  try {
+    const z = db?.prepare("select inhalt from daten where sammlung = 'roh' and id = 'firma' and geloescht = 0").get();
+    if (!z) return false;
+    const r = JSON.parse(z.inhalt);
+    const f = typeof r?.daten === 'string' ? JSON.parse(r.daten) : r;
+    return f?.lkwFahrzeiten === true;
+  } catch {
+    return false;
+  }
+}
+
 export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONTIX_ORS_KEY, orsAdresse = process.env.MONTIX_ORS_URL || ORS_ADRESSE } = {}) {
   async function geocode(_db, s) {
     const t = anschriftOrt(s);
@@ -194,11 +207,15 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
     return geocode(db, s);
   }
 
-  /** Fahrzeit in Sekunden: openrouteservice (Lkw), sonst Luftlinie × Umweg bei Lkw-Schnitt. */
+  /**
+   * Fahrzeit in Sekunden: openrouteservice (Lkw), sonst Luftlinie × Umweg bei Lkw-Schnitt.
+   * openrouteservice nur, wenn der Server einen Schlüssel hat UND der Betrieb es eingeschaltet hat
+   * (`lkwFahrzeiten` in den Firmendaten): Der Betrieb entscheidet, ob Positionen an HeiGIT gehen.
+   */
   const routenCache = new Map();
-  async function fahrzeit(von, nach) {
+  async function fahrzeit(von, nach, { ors = false } = {}) {
     const schaetzung = (abstandM(von, nach) * UMWEG) / ((LKW_KMH * 1000) / 3600);
-    if (!orsSchluessel) return schaetzung;
+    if (!orsSchluessel || !ors) return schaetzung;
     const k = [von.lat, von.lon, nach.lat, nach.lon].map((x) => x.toFixed(3)).join(',');
     const c = routenCache.get(k);
     if (c && Date.now() - c.zeit < 5 * 60_000) return c.sek;
@@ -223,6 +240,7 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
    * erledigten Stopp) Abschnitt für Abschnitt, plus Standzeit an jedem Stopp davor.
    */
   async function ankunftszeiten(db, tour, st, letzte) {
+    const ors = lkwFahrzeitenAn(db);
     const standzeit = (Number(tour.standzeitMin) > 0 ? Number(tour.standzeitMin) : STANDZEIT_MIN) * 60_000;
     const ergebnis = {};
     if (st.status === 'geplant' || st.status === 'fertig') return ergebnis;
@@ -242,7 +260,7 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
         continue;
       }
       if (!ort || !ziel) break;
-      uhr += (await fahrzeit(ort, ziel)) * 1000;
+      uhr += (await fahrzeit(ort, ziel, { ors })) * 1000;
       ergebnis[s.id] = new Date(uhr).toISOString();
       uhr += standzeit;
       ort = ziel;

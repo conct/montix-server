@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 
 import { erstelleDienst } from '../dienst.mjs';
 import { oeffneSpeicher } from '../speicher.mjs';
-import { stand, tourenNutzung } from '../touren.mjs';
+import { erstelleOrtung, lkwFahrzeitenAn, stand, tourenNutzung } from '../touren.mjs';
 import { testAdressen } from './adressen-hilfe.mjs';
 
 let server;
@@ -248,4 +248,30 @@ test('Nutzung für die Rechnung: Fahrzeuge je Kennzeichen, Fremdfahrer je Tour m
   assert.equal(n.jeFahrzeug, 7.99);
   assert.deepEqual(n.fremd.map((g) => [g.name, g.touren, g.betrag]), [['Fremd Fritz', 8, 2.99], ['Partner GmbH', 2, 0.98]]);
   assert.equal(n.summe, 27.94);
+});
+
+test('openrouteservice nur, wenn der Betrieb Lkw-Fahrzeiten eingeschaltet hat', async () => {
+  const db = speicher.oeffneBetrieb ? speicher.oeffneBetrieb(betrieb).db : speicher.alleBetriebe().find((b) => b.id === betrieb.id || b.id === betrieb)?.db;
+  assert.ok(db);
+  const rufe = [];
+  const holen = async (url, o) => (rufe.push({ url, o }), { ok: true, json: async () => ({ routes: [{ summary: { duration: 6000 } }] }) });
+  const ortung = erstelleOrtung({ holen, orsSchluessel: 'schluessel' });
+  const dd = { lat: 51.05, lon: 13.74 };
+  const l = { lat: 51.34, lon: 12.37 };
+  // Ohne Einschalten: Schätzung, nichts geht hinaus
+  assert.equal(lkwFahrzeitenAn(db), false);
+  const geschaetzt = await ortung.fahrzeit(dd, l);
+  assert.equal(rufe.length, 0);
+  assert.ok(geschaetzt > 3600);
+  // Eingeschaltet: Anfrage an die neue Adresse, nur zwei Koordinatenpaare
+  speicher.schreiben(db, 'test', [{ sammlung: 'roh', id: 'firma', inhalt: { daten: JSON.stringify({ party: { name: 'Spedition Muster' }, lkwFahrzeiten: true }) }, geaendert: new Date().toISOString() }]);
+  assert.equal(lkwFahrzeitenAn(db), true);
+  assert.equal(await ortung.fahrzeit(dd, l, { ors: lkwFahrzeitenAn(db) }), 6000);
+  assert.equal(rufe.length, 1);
+  assert.equal(rufe[0].url, 'https://api.heigit.org/openrouteservice/v2/directions/driving-hgv');
+  assert.deepEqual(JSON.parse(rufe[0].o.body), { coordinates: [[13.74, 51.05], [12.37, 51.34]] });
+  // Ohne Schlüssel am Server bleibt es bei der Schätzung, auch wenn der Betrieb es will
+  const ohne = erstelleOrtung({ holen, orsSchluessel: '' });
+  assert.equal(await ohne.fahrzeit(dd, l, { ors: true }), geschaetzt);
+  assert.equal(rufe.length, 1);
 });
