@@ -55,7 +55,7 @@ import { GERAETE_SEITE, geraeteDb, melden as geraetMelden, liste as geraeteListe
 import { erstellePartner, PartnerFehler } from './partner.mjs';
 // Abo und Postfach nur auf dem zentralen Server; im öffentlichen Paket leere Fassungen — siehe anbieter.mjs.
 import { betriebUuid, erstelleAbos, erstellePostfach, KaufFehler } from './anbieter.mjs';
-import { aufraeumen as buchungenAufraeumen, BuchungFehler, buchungOeffentlich, buchungWeg, erstelleBuchungsPost } from './terminbuchung.mjs';
+import { aufraeumen as buchungenAufraeumen, BuchungFehler, buchungenErinnern, buchungOeffentlich, buchungWeg, erstelleBuchungsPost } from './terminbuchung.mjs';
 import { erstelleGeheim } from './geheim.mjs';
 import { aufraeumen as termineAufraeumen, erinnerungenVerschicken, TerminFehler, terminOeffentlich, terminWeg } from './terminmitteilung.mjs';
 
@@ -1070,8 +1070,11 @@ export function erstelleDienst(
       } catch (e) {
         console.error('Terminerinnerung', b.id, e);
       }
+      // Online gebuchte Termine: Erinnerung über das Postfach des Betriebs (terminbuchung.mjs).
+      void buchungenErinnern(b.db, b, buchungsPost, letzteBasis, jetzt).catch((e) => console.error('Buchungserinnerung', b.id, e));
     }
   };
+  server.buchungenErinnern = (jetzt) => Promise.all(speicher.alleBetriebe().map((b) => buchungenErinnern(b.db, b, buchungsPost, letzteBasis, jetzt)));
   // Abgelaufene Freigaben: Dateien löschen (die Zeile bleibt für „Meine Freigaben“ mit Abrufen).
   const aufraeumen = () => {
     try {

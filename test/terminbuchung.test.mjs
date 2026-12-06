@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test';
 import { erstelleDienst } from '../dienst.mjs';
 import { oeffneSpeicher } from '../speicher.mjs';
 import { aufraeumen, tabelle } from '../terminbuchung.mjs';
-import { belegung, buchbar, feiertage, feiertageIm, freieZeiten, leistungPruefen, minuten, personWaehlen } from '../terminbuchung-zeiten.mjs';
+import { belegung, buchbar, feiertage, feiertageIm, freieZeiten, jetztLokal, leistungPruefen, minuten, personWaehlen } from '../terminbuchung-zeiten.mjs';
 
 // ——— Reine Rechnung ———
 
@@ -230,6 +230,44 @@ test('Direkt gebucht mit Postfach: Bestätigungslink per Mail, dann Termin; vers
   // Löschfrist: 31 Tage nach dem Termin ist die Buchung weg
   aufraeumen(db, Date.parse(`${z.start}:00Z`) + 31 * 86400000);
   assert.equal(db.prepare('select count(*) as n from buchungen where id = ?').get(z.id).n, 0);
+});
+
+test('Erinnerung am Vortag: einmal je Beginn, nicht bei frischer Buchung, nur über das Postfach', async () => {
+  const chef = await geraet('Chef Drei', 'verwalter');
+  const db = x.speicher.pruefe(chef.token).db;
+  const jetzt = Date.now();
+  const vorZweiTagen = new Date(jetzt - 2 * 86400000).toISOString();
+  const neu = (id, stunden, geaendert, email = 'kim@example.org') =>
+    db
+      .prepare("insert into buchungen (id, schluessel, leistung, leistung_name, start, dauer, status, name, email, erstellt, geaendert) values (?, ?, 'beratung', 'Beratung', ?, 30, 'bestaetigt', 'Kim Kunde', ?, ?, ?)")
+      .run(id, `g${id.padEnd(22, 'x')}`, jetztLokal(jetzt + stunden * 3600000), email, geaendert, geaendert);
+  mails.length = 0;
+  neu('morgen', 20, vorZweiTagen);
+  neu('spaeter', 30, vorZweiTagen);
+  neu('frisch', 10, new Date(jetzt - 3600000).toISOString());
+  neu('ohnemail', 12, vorZweiTagen, null);
+  await x.server.buchungenErinnern(jetzt);
+  assert.equal(mails.length, 1);
+  assert.match(mails[0].betreff, /Erinnerung/);
+  assert.equal(mails[0].an, 'kim@example.org');
+  assert.match(mails[0].text, /\/gebucht\/gmorgen/);
+  // Kein zweites Mal; verschoben innerhalb der 24 Stunden = neue Erinnerung
+  await x.server.buchungenErinnern(jetzt + 60000);
+  assert.equal(mails.length, 1);
+  db.prepare("update buchungen set start = ? where id = 'morgen'").run(jetztLokal(jetzt + 22 * 3600000));
+  await x.server.buchungenErinnern(jetzt + 120000);
+  assert.equal(mails.length, 2);
+  // Die spätere kommt dran, sobald sie in die 24 Stunden rückt
+  await x.server.buchungenErinnern(jetzt + 7 * 3600000);
+  assert.equal(mails.length, 3);
+  // Ohne Postfach keine Mail
+  const e = JSON.parse(db.prepare("select daten from buchung_einstellung where id = 'haupt'").get().daten);
+  db.prepare("update buchung_einstellung set daten = ? where id = 'haupt'").run(JSON.stringify({ ...e, postfach: null }));
+  neu('ohnepostfach', 15, vorZweiTagen);
+  await x.server.buchungenErinnern(jetzt);
+  assert.equal(mails.length, 3);
+  db.prepare("update buchung_einstellung set daten = ? where id = 'haupt'").run(JSON.stringify(e));
+  db.prepare("delete from buchungen where id in ('morgen', 'spaeter', 'frisch', 'ohnemail', 'ohnepostfach')").run();
 });
 
 test('Ausgeschaltet oder unbekannter Link: keine Seite', async () => {

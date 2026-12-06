@@ -78,6 +78,8 @@ export function tabelle(db) {
     create index if not exists buchungen_start on buchungen (start);
     create table if not exists mail_konto (mitarbeiter text primary key, daten text not null, geaendert text not null);
   `);
+  // Erinnerung am Vortag (seit 06.12.2026): Beginn, an den zuletzt erinnert wurde — verschoben = neu erinnern.
+  if (!db.prepare('pragma table_info(buchungen)').all().some((c) => c.name === 'erinnert')) db.exec('alter table buchungen add column erinnert text');
 }
 
 const jetztIso = () => new Date().toISOString();
@@ -202,6 +204,9 @@ export function kundenMail(art, b, firma, link) {
     bestaetigt: [`Ihr Termin bei ${firma.name}: ${wann}`, `${anrede}Ihr Termin steht:\n${b.leistung_name}, ${wann}${b.adresse ? `\nOrt: ${b.adresse}` : ''}${verwalten}`],
     verschoben: [`Ihr Termin bei ${firma.name} ist verschoben`, `${anrede}Ihr Termin ist verschoben auf:\n${b.leistung_name}, ${wann}${verwalten}`],
     abgelehnt: [`Ihre Terminanfrage bei ${firma.name}`, `${anrede}Leider können wir den Termin am ${wann} nicht übernehmen.${b.grund ? `\n\n${b.grund}` : ''}\n\nGern finden wir telefonisch einen anderen Termin.`],
+    erinnerung: [`Erinnerung: Ihr Termin bei ${firma.name} morgen`, `${anrede}wir möchten Sie an Ihren Termin erinnern:
+${b.leistung_name}, ${wann}${b.adresse ? `
+Ort: ${b.adresse}` : ''}${verwalten}`],
     abgesagt: [`Ihr Termin bei ${firma.name} ist abgesagt`, `${anrede}der Termin ${b.leistung_name} am ${wann} ist abgesagt.${b.grund ? `\n\n${b.grund}` : ''}`],
   }[art];
   return { betreff: t[0], text: t[1] + gruss };
@@ -254,6 +259,39 @@ function terminEntfernen(speicher, db, b) {
     const t = JSON.parse(z.inhalt);
     speicher.schreiben(db, 'buchung', [{ sammlung: 'termine', id: b.termin, inhalt: { ...t, titel: t.titel?.startsWith('Abgesagt: ') ? t.titel : `Abgesagt: ${t.titel}`, buchung: { ...(t.buchung ?? {}), id: b.id, abgesagt: true }, updatedAt: jetztIso() }, geaendert }]);
   }
+}
+
+// ——— Erinnerung am Vortag ———
+
+/**
+ * Bestätigte Buchungen mit E-Mail-Adresse bekommen etwa 24 Stunden vor Beginn eine Erinnerung — nur über
+ * das Postfach des Betriebs, wie jede Mail der Terminbuchung. Wer erst innerhalb der letzten 24 Stunden
+ * gebucht hat, hat die Bestätigung gerade bekommen und wird nicht erinnert. Hat der Betrieb für denselben
+ * Termin schon eine Terminmitteilung mit Erinnerung verschickt, bleibt es bei der einen.
+ */
+export async function buchungenErinnern(db, betrieb, post, basis, jetzt = Date.now()) {
+  tabelle(db);
+  const e = einstellungLesen(db);
+  if (!post || !e.aktiv || !e.postfach) return 0;
+  const nun = jetztLokal(jetzt);
+  const bis = jetztLokal(jetzt + 24 * 3600000);
+  const kurzVorher = new Date(jetzt - 24 * 3600000).toISOString();
+  const zeilen = db.prepare("select * from buchungen where status = 'bestaetigt' and email is not null and start > ? and start <= ? and (erinnert is null or erinnert <> start)").all(nun, bis);
+  let mitteilung = null;
+  try {
+    mitteilung = db.prepare('select 1 from terminmitteilung where termin = ? and erinnerung = 1');
+  } catch {
+    mitteilung = null;
+  }
+  let n = 0;
+  for (const z of zeilen) {
+    db.prepare('update buchungen set erinnert = ? where id = ?').run(z.start, z.id);
+    if (z.geaendert > kurzVorher) continue;
+    if (z.termin && mitteilung?.get(z.termin)) continue;
+    const firma = firmaVon(db, betrieb);
+    if (await post(db, e.postfach, { an: z.email, ...kundenMail('erinnerung', z, firma, `${basis}/gebucht/${z.schluessel}`) }).catch(() => false)) n++;
+  }
+  return n;
 }
 
 // ——— Aufräumen ———
