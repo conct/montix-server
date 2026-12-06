@@ -141,7 +141,7 @@ export function eingabeFuer(db, leistung, firma, { jetzt = jetztLokal(), ohne = 
     .filter((z) => !ohne?.termin || z.id !== ohne.termin)
     .map((z) => JSON.parse(z.inhalt));
   const zeiten = db
-    .prepare("select inhalt from daten where sammlung = 'zeiten' and geloescht = 0 and json_extract(inhalt, '$.art') != 'arbeit' and coalesce(json_extract(inhalt, '$.ende'), json_extract(inhalt, '$.beginn')) >= ?")
+    .prepare("select inhalt from daten where sammlung = 'zeiten' and geloescht = 0 and json_extract(inhalt, '$.art') != 'arbeit' and (json_extract(inhalt, '$.art') = 'vertrag' or coalesce(json_extract(inhalt, '$.ende'), json_extract(inhalt, '$.beginn')) >= ?)")
     .all(von)
     .map((z) => JSON.parse(z.inhalt));
   const jetztIsoWert = jetztIso();

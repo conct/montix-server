@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test';
 import { erstelleDienst } from '../dienst.mjs';
 import { oeffneSpeicher } from '../speicher.mjs';
 import { aufraeumen, tabelle } from '../terminbuchung.mjs';
-import { belegung, buchbar, feiertage, feiertageIm, freieZeiten, jetztLokal, leistungPruefen, minuten, personWaehlen } from '../terminbuchung-zeiten.mjs';
+import { arbeitstagLautVertrag, belegung, buchbar, feiertage, feiertageIm, freieZeiten, jetztLokal, leistungPruefen, minuten, personWaehlen } from '../terminbuchung-zeiten.mjs';
 
 // ——— Reine Rechnung ———
 
@@ -58,6 +58,27 @@ test('Mehrtägiger Termin blockiert jeden Tag, abgesagte und abgelehnte Urlaube 
   assert.equal(abwesend.size, 0);
   const tage = freieZeiten({ leistung, personen: ['anna'], belegt, abwesend, jetzt: '2026-12-07T00:00', tage: 5 });
   assert.deepEqual(tage.map((t) => t.zeiten.length), [0, 0, 0, 4, 4]);
+});
+
+test('Arbeitsvertrag: nur an Arbeitstagen buchbar, ab Vertragsbeginn, neuer Zeitraum gilt ab seinem Tag', () => {
+  // Bert arbeitet Mo–Mi, ab 14.12. Mo–Fr; Anna ohne Vertrag; Cleo mit Vertrag ohne feste Tage
+  const zeiten = [
+    { id: 'bert_vertrag', mitarbeiter: 'bert', art: 'vertrag', perioden: [{ ab: '2026-01-01', wochenstunden: 24, tage: [1, 2, 3], urlaubJahr: 18 }, { ab: '2026-12-14', wochenstunden: 40, tage: [1, 2, 3, 4, 5], urlaubJahr: 30 }] },
+    { id: 'cleo_vertrag', mitarbeiter: 'cleo', art: 'vertrag', perioden: [{ ab: '2026-01-01', wochenstunden: 10, tage: [], urlaubJahr: 10 }] },
+    { id: 'dora_vertrag', mitarbeiter: 'dora', art: 'vertrag', perioden: [{ ab: '2026-12-10', wochenstunden: 40, tage: [1, 2, 3, 4, 5], urlaubJahr: 30 }] },
+  ];
+  const { abwesend } = belegung({ zeiten, von: '2026-12-07', bis: '2026-12-18' });
+  assert.equal(abwesend.has('anna'), false);
+  assert.equal(abwesend.get('cleo').size, 0);
+  // 07.12. ist Montag: Bert Mo–Mi, Do/Fr (10./11.) nicht; ab 14.12. auch Do/Fr; Wochenende nie
+  assert.deepEqual([...abwesend.get('bert')].sort(), ['2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13']);
+  // Dora erst ab 10.12.
+  assert.ok(abwesend.get('dora').has('2026-12-09'));
+  assert.ok(!abwesend.get('dora').has('2026-12-10'));
+  assert.equal(arbeitstagLautVertrag(zeiten[0], '2026-12-17'), true);
+  // Freie Zeiten: Donnerstag 10.12. nur Anna
+  const tag = freieZeiten({ leistung, personen: ['bert', 'anna'], belegt: [], abwesend, jetzt: '2026-12-10T00:00', tage: 1 })[0];
+  assert.deepEqual(tag.zeiten[0].personen, ['anna']);
 });
 
 test('Person mit der wenigsten Belegung am Tag', () => {

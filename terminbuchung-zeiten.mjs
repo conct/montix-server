@@ -190,8 +190,16 @@ export function belegung({ termine = [], zeiten = [], buchungen = [], von, bis }
     belegt.push({ person: b.person ?? null, von: a, bis: a + Math.max(1, Number(b.dauer) || 60) });
   }
   const abwesend = new Map();
+  // Arbeitsvertrag: an Tagen, die laut Vertrag keine Arbeitstage sind (oder vor Vertragsbeginn), ist die
+  // Person nicht buchbar. Ohne Vertrag oder ohne festgelegte Arbeitstage gilt keine Einschränkung.
+  for (const v of zeiten) {
+    if (v?.art !== 'vertrag' || !v.mitarbeiter || !Array.isArray(v.perioden) || !v.perioden.length) continue;
+    const tage = abwesend.get(v.mitarbeiter) ?? new Set();
+    for (let tag = von; tag <= bis; tag = plusTage(tag, 1)) if (!arbeitstagLautVertrag(v, tag)) tage.add(tag);
+    abwesend.set(v.mitarbeiter, tage);
+  }
   for (const z of zeiten) {
-    if (!z || z.storniert || z.art === 'arbeit' || !z.mitarbeiter || z.antrag?.status === 'abgelehnt') continue;
+    if (!z || z.storniert || z.art === 'arbeit' || z.art === 'vertrag' || !z.mitarbeiter || z.antrag?.status === 'abgelehnt') continue;
     const a = String(z.beginn ?? '').slice(0, 10);
     const e = String(z.ende ?? z.beginn ?? '').slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(a) || e < von || a > bis) continue;
@@ -200,6 +208,18 @@ export function belegung({ termine = [], zeiten = [], buchungen = [], von, bis }
     abwesend.set(z.mitarbeiter, tage);
   }
   return { belegt, abwesend };
+}
+
+/**
+ * Arbeitet die Person laut Vertrag an diesem Tag? Wie periodeAm/sollMin in src/features/zeiten/konto.ts:
+ * es gilt der jüngste Zeitraum mit `ab` ≤ Tag; vor dem ersten Zeitraum kein Arbeitstag. Ein Schichtplan
+ * (`schichten`) entscheidet hier nicht — Schichten legen Uhrzeiten fest, nicht die Buchbarkeit.
+ */
+export function arbeitstagLautVertrag(v, tag) {
+  const p = v.perioden.filter((x) => x?.ab && x.ab <= tag).sort((a, b) => b.ab.localeCompare(a.ab))[0];
+  if (!p) return false;
+  if (!Array.isArray(p.tage) || !p.tage.length) return true;
+  return p.tage.includes(wochentag(tag));
 }
 
 // ——— Freie Zeiten ———
