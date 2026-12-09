@@ -1093,6 +1093,7 @@ export function erstelleDienst(
       }
     }
   };
+  const mailMelden = () => mailWeg.melden(speicher, { push, tokensVon, nachricht: pushNachricht });
   if (zeitgeber) {
     aufraeumen();
     let minuten = 0;
@@ -1103,6 +1104,8 @@ export function erstelleDienst(
       termineErinnern();
       // Online-Zahlungen im Kundenportal, deren Kunde nicht zurückgekehrt ist (alle 10 Minuten).
       if ((minuten + 1) % 10 === 0) void offeneZahlungenPruefen(speicher, zahlungsweg, push).catch((e) => console.error('Zahlungen prüfen', e));
+      // Neue Mails in den Postfächern der Mitarbeiter melden (alle 5 Minuten, mail.mjs).
+      if ((minuten + 1) % 5 === 0) void mailMelden().catch((e) => console.error('Mail melden', e));
       if (++minuten % 60 === 0) {
         aufraeumen();
         void abos.auffrischen();
@@ -1134,6 +1137,7 @@ export function erstelleDienst(
   server.termineErinnern = termineErinnern;
   server.kurse = kurse;
   server.bmf = bmf;
+  server.mailMelden = mailMelden;
   server.offeneZahlungenPruefen = () => offeneZahlungenPruefen(speicher, zahlungsweg, push);
   return server;
 }

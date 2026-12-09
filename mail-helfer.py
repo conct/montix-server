@@ -276,6 +276,48 @@ def ungelesen(m) -> dict:
     return {"ungelesen": int(t.group(1)) if t else 0}
 
 
+NEU_MAX = 5
+
+
+def neu(m, seit: int | None, gueltig: int | None) -> dict:
+    """Neue ungelesene Mails im Posteingang seit einer UID — für die Mitteilung bei neuer Mail.
+
+    Ohne `seit` oder bei geänderter UIDVALIDITY (Postfach neu aufgebaut) nur den Stand zurückgeben,
+    damit der Server ab hier zählt und nicht alte Mails meldet. Höchstens NEU_MAX mit Absender und
+    Betreff (die neuesten), dazu die Gesamtzahl.
+    """
+    typ, daten = m.status("INBOX", "(UIDNEXT UIDVALIDITY)")
+    roh = (daten[0] or b"") if typ == "OK" else b""
+    naechste = re.search(rb"UIDNEXT (\d+)", roh)
+    gueltigkeit = re.search(rb"UIDVALIDITY (\d+)", roh)
+    if not naechste or not gueltigkeit:
+        raise Fehler("Der Posteingang meldet keinen Stand.")
+    stand = {"uidnext": int(naechste.group(1)), "gueltig": int(gueltigkeit.group(1)), "mails": [], "anzahl": 0}
+    if not seit or gueltig != stand["gueltig"] or stand["uidnext"] <= seit:
+        return stand
+    waehlen(m, "INBOX")
+    typ, daten = m.uid("search", None, f"UNSEEN UID {seit}:*")
+    # „n:*“ liefert auf manchen Servern auch die letzte Mail, wenn n größer ist — deshalb nachfiltern.
+    uids = sorted(u for u in (int(x) for x in (daten[0] or b"").split()) if u >= seit)
+    stand["anzahl"] = len(uids)
+    if not uids:
+        return stand
+    menge = ",".join(str(u) for u in uids[-NEU_MAX:])
+    typ, daten = m.uid("fetch", menge, "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+    for teil in daten:
+        if not isinstance(teil, tuple):
+            continue
+        meta, kopfzeilen = teil
+        uid = re.search(rb"UID (\d+)", meta)
+        if not uid:
+            continue
+        k = email.message_from_bytes(kopfzeilen, policy=email.policy.compat32)
+        von = adressen(k.get("From"))
+        stand["mails"].append({"uid": int(uid.group(1)), "von": (von[0]["name"] or von[0]["adresse"]) if von else "", "betreff": kopf(k.get("Subject"))})
+    stand["mails"].sort(key=lambda x: x["uid"])
+    return stand
+
+
 def markieren(m, ordner: str, uid: int, gelesen: bool) -> dict:
     waehlen(m, ordner, nur_lesen=False)
     m.uid("store", str(uid), "+FLAGS" if gelesen else "-FLAGS", "(\\Seen)")
@@ -386,6 +428,8 @@ def ausfuehren(auftrag: dict) -> dict:
             return {"ordner": ordner_liste(m)}
         if aktion == "ungelesen":
             return ungelesen(m)
+        if aktion == "neu":
+            return neu(m, auftrag.get("seit"), auftrag.get("gueltig"))
         if aktion == "liste":
             return liste(m, auftrag.get("ordner") or "INBOX", auftrag.get("vor"))
         if aktion == "nachricht":

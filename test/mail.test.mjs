@@ -125,3 +125,85 @@ test('mail-helfer.py: Syntax und saubere Fehlermeldung ohne Server', { skip: !py
   assert.equal(r.ok, false);
   assert.match(r.fehler, /nicht erreichbar/);
 });
+
+test('Mitteilung bei neuer Mail: erst Stand merken, dann Absender und Betreff; aus, ohne Gerät, Fehlerpause', async () => {
+  const sp = oeffneSpeicher(':memory:');
+  const bt = sp.betriebAnlegen('Melde GmbH');
+  const gepusht = [];
+  const auftr = [];
+  let neu = () => ({ ok: true, uidnext: 10, gueltig: 1, mails: [], anzahl: 0 });
+  const helfer = async (a) => (auftr.push(a), a.aktion === 'neu' ? neu(a) : { ok: true, ordner: [] });
+  const srv = erstelleDienst(sp, { zeitgeber: false, senden: () => {}, push: async (n) => void gepusht.push(...n), mailHelfer: helfer });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const b = `http://127.0.0.1:${srv.address().port}`;
+  const ruf = async (pfad, token, body) => {
+    const r = await fetch(b + pfad, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, daten: await r.json() };
+  };
+  const anmelden = async (name) => {
+    const { code } = sp.einladen(bt, name, 'mitarbeiter');
+    const r = await fetch(`${b}/anmelden`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, geraet: `Handy ${name}` }) });
+    return (await r.json()).token;
+  };
+  try {
+    const dora = await anmelden('Dora');
+    const emil = await anmelden('Emil');
+    await ruf('/mail/konto', dora, { ...KONTO, adresse: 'dora@muster.de' });
+    await ruf('/mail/konto', emil, { ...KONTO, adresse: 'emil@muster.de' });
+    assert.equal((await ruf('/push/token', dora, { token: 'ExponentPushToken[dora1234567]', plattform: 'android' })).status, 200);
+    assert.equal((await ruf('/mail/konto', dora)).daten.meldungen, true, 'Vorgabe: an');
+    const neuAuftraege = () => auftr.filter((a) => a.aktion === 'neu');
+
+    // Erster Lauf: nur den Stand merken. Emil hat kein Gerät mit Push — sein Postfach wird nicht gefragt.
+    await srv.mailMelden();
+    assert.equal(neuAuftraege().length, 1);
+    assert.equal(neuAuftraege()[0].konto.adresse, 'dora@muster.de');
+    assert.equal(neuAuftraege()[0].seit, null);
+    assert.equal(gepusht.length, 0, 'nichts Altes melden');
+
+    // Eine neue Mail: Absender als Titel, Betreff als Text, Kanal „mail“, Antippen öffnet die Mails.
+    neu = () => ({ ok: true, uidnext: 11, gueltig: 1, anzahl: 1, mails: [{ uid: 10, von: 'Kunde Albrecht', betreff: 'Termin morgen?' }] });
+    await srv.mailMelden();
+    assert.equal(neuAuftraege().at(-1).seit, 10);
+    assert.equal(neuAuftraege().at(-1).gueltig, 1);
+    assert.deepEqual(
+      gepusht.map((n) => [n.to, n.title, n.body, n.data.url, n.channelId]),
+      [['ExponentPushToken[dora1234567]', 'Kunde Albrecht', 'Termin morgen?', '/mail', 'mail']],
+    );
+    assert.equal(neuAuftraege().at(-1).konto.passwort, 'geheim123', 'Zugangsdaten nur an den Helfer');
+
+    // Mehrere: Zahl im Titel, die neuesten zuerst.
+    neu = () => ({ ok: true, uidnext: 14, gueltig: 1, anzahl: 3, mails: [{ uid: 11, von: 'A', betreff: 'eins' }, { uid: 12, von: 'B', betreff: 'zwei' }, { uid: 13, von: 'C', betreff: '' }] });
+    await srv.mailMelden();
+    assert.equal(neuAuftraege().at(-1).seit, 11);
+    assert.equal(gepusht.at(-1).title, '3 neue E-Mails');
+    assert.equal(gepusht.at(-1).body, 'C: (ohne Betreff)\nB: zwei\nA: eins');
+
+    // Postfach neu aufgebaut (andere UIDVALIDITY): nur Stand, keine Meldung.
+    const vorher = gepusht.length;
+    neu = () => ({ ok: true, uidnext: 3, gueltig: 2, anzahl: 2, mails: [{ uid: 1, von: 'X', betreff: 'alt' }] });
+    await srv.mailMelden();
+    assert.equal(gepusht.length, vorher);
+
+    // Ausgeschaltet: nicht mehr fragen.
+    assert.equal((await ruf('/mail/meldungen', dora, { an: false })).daten.meldungen, false);
+    assert.equal((await ruf('/mail/konto', dora)).daten.meldungen, false);
+    const zahl = neuAuftraege().length;
+    await srv.mailMelden();
+    assert.equal(neuAuftraege().length, zahl);
+
+    // Wieder an, Anmeldung scheitert: Pause bis zum nächsten Versuch.
+    await ruf('/mail/meldungen', dora, { an: true });
+    neu = () => ({ ok: false, fehler: 'Anmeldung abgelehnt' });
+    await srv.mailMelden();
+    await srv.mailMelden();
+    assert.equal(neuAuftraege().length, zahl + 1, 'nach einem Fehler wartet der nächste Versuch');
+
+    // Postfach entfernt: kein Stand mehr, nichts zu fragen.
+    await ruf('/mail/konto/loeschen', dora, {});
+    await srv.mailMelden();
+    assert.equal(neuAuftraege().length, zahl + 1);
+  } finally {
+    srv.close();
+  }
+});

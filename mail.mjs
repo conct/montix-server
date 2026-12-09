@@ -6,10 +6,17 @@
 // mail-schluessel.bin), je Mitarbeiter in der Datenbank des Betriebs. Mails selbst legt der Server
 // nicht ab; sie gehen bei jeder Anfrage durch (mail-helfer.py, ein Lauf je Anfrage).
 //
+// Mitteilung bei neuer Mail: `mailWeg.melden(speicher, push)` (alle 5 Minuten vom Zeitgeber) fragt je
+// Postfach mit Push-Gerät den Posteingang nach ungelesenen Mails seit der zuletzt gesehenen UID und
+// schickt Absender und Betreff (Kanal „mail“). Gemerkt wird nur der Stand (UIDNEXT, UIDVALIDITY) in
+// mail_stand — keine Mail. Der erste Lauf und ein neu aufgebautes Postfach setzen nur den Stand.
+// Scheitert die Anmeldung, wartet der nächste Versuch länger (5, 10, 20 … bis 120 Minuten).
+//
 //   GET  /mail/konto                       → { eingerichtet, name?, adresse?, imapHost?, … }  (ohne Passwort)
 //   POST /mail/konto {name, adresse, imapHost, imapPort, smtpHost, smtpPort, benutzer, smtpBenutzer?, passwort?}
 //                                          → prüft die Anmeldung, speichert; { eingerichtet, ordner }
 //   POST /mail/konto/loeschen              → {}
+//   POST /mail/meldungen {an}              → { meldungen }  Mitteilung bei neuer Mail (Vorgabe an)
 //   GET  /mail/ordner                      → { ordner: [{ pfad, name, rolle }] }
 //   GET  /mail/ungelesen                   → { ungelesen }  (Posteingang, für die Glocke)
 //   GET  /mail/liste?ordner=&vor=<uid>     → { gesamt, mails: [{ uid, von, an, betreff, datum, gelesen, beantwortet, anhang }] }
@@ -67,7 +74,18 @@ export function pythonHelfer(auftrag, { python = process.env.MONTIX_PYTHON ?? 'p
 }
 
 const tabelle = (db) =>
-  db.exec(`create table if not exists mail_konto (mitarbeiter text primary key, daten text not null, geaendert text not null)`);
+  db.exec(`create table if not exists mail_konto (mitarbeiter text primary key, daten text not null, geaendert text not null);
+    create table if not exists mail_stand (mitarbeiter text primary key, aus integer not null default 0, uidnext integer, gueltig integer, fehler integer not null default 0, naechster text)`);
+
+/** Text der Mitteilung: eine Mail mit Absender und Betreff, mehrere als Zahl und die neuesten Absender. */
+export function mailMitteilung(r) {
+  const n = Math.max(r.anzahl ?? 0, r.mails?.length ?? 0);
+  if (!n) return null;
+  const kurz = (s, max) => (String(s ?? '').length > max ? `${String(s).slice(0, max - 1)}…` : String(s ?? ''));
+  if (n === 1 && r.mails?.[0]) return { titel: kurz(r.mails[0].von || 'Neue E-Mail', 60), text: kurz(r.mails[0].betreff || '(ohne Betreff)', 140) };
+  const zeilen = (r.mails ?? []).slice(-3).reverse().map((m) => `${kurz(m.von, 30)}: ${kurz(m.betreff || '(ohne Betreff)', 60)}`);
+  return { titel: `${n} neue E-Mails`, text: zeilen.join('\n') };
+}
 
 const host = (v, was) => {
   const h = String(v ?? '').trim().toLowerCase();
@@ -104,13 +122,82 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
     return rest;
   }
 
-  return async function mailWeg(methode, pfad, url, wer, koerper) {
+  const meldungenAn = (db, id) => {
+    tabelle(db);
+    return !db.prepare('select aus from mail_stand where mitarbeiter = ?').get(id)?.aus;
+  };
+
+  let laeuft = false;
+  /**
+   * Neue Mails melden — alle Betriebe, alle Postfächer mit eingeschalteter Meldung und mindestens einem
+   * Gerät mit Push. Läuft nie doppelt; ein Postfach nach dem anderen (je ein kurzer Helfer-Lauf).
+   * `tokensVon(db, ids)` und `push(nachrichten)` kommen vom Dienst; `nachricht` baut eine Push-Nachricht.
+   */
+  async function melden(speicher, { push, tokensVon, nachricht, jetzt = () => new Date() }) {
+    if (laeuft) return;
+    laeuft = true;
+    try {
+      for (const b of speicher.alleBetriebe()) {
+        const db = b.db;
+        tabelle(db);
+        const konten = db.prepare("select k.mitarbeiter as id from mail_konto k join mitarbeiter m on m.id = k.mitarbeiter where m.aktiv = 1 and m.rolle != 'empfaenger'").all();
+        for (const { id } of konten) {
+          const st = db.prepare('select * from mail_stand where mitarbeiter = ?').get(id) ?? { aus: 0, uidnext: null, gueltig: null, fehler: 0, naechster: null };
+          if (st.aus) continue;
+          const ziele = tokensVon(db, [id]);
+          // Ohne Gerät nichts abfragen — und beim nächsten Gerät von vorn zählen statt Altes nachzumelden.
+          if (!ziele.length) {
+            if (st.uidnext !== null) db.prepare('update mail_stand set uidnext = null, gueltig = null where mitarbeiter = ?').run(id);
+            continue;
+          }
+          if (st.naechster && st.naechster > jetzt().toISOString()) continue;
+          const konto = kontoLesen(db, id);
+          if (!konto) continue;
+          const r = await helfer({ aktion: 'neu', konto, seit: st.uidnext, gueltig: st.gueltig });
+          if (!r?.ok) {
+            const fehler = (st.fehler ?? 0) + 1;
+            const warten = Math.min(120, 5 * 2 ** (fehler - 1));
+            db.prepare('insert into mail_stand (mitarbeiter, fehler, naechster) values (?, ?, ?) on conflict(mitarbeiter) do update set fehler = excluded.fehler, naechster = excluded.naechster').run(
+              id,
+              fehler,
+              new Date(jetzt().getTime() + warten * 60_000).toISOString(),
+            );
+            continue;
+          }
+          const zaehlt = st.uidnext !== null && st.gueltig === r.gueltig;
+          db.prepare('insert into mail_stand (mitarbeiter, uidnext, gueltig, fehler, naechster) values (?, ?, ?, 0, null) on conflict(mitarbeiter) do update set uidnext = excluded.uidnext, gueltig = excluded.gueltig, fehler = 0, naechster = null').run(
+            id,
+            r.uidnext,
+            r.gueltig,
+          );
+          const m = zaehlt ? mailMitteilung(r) : null;
+          if (m) await push(ziele.map((t) => nachricht(t, m.titel, m.text, false, '/mail', 'mail')));
+        }
+      }
+    } finally {
+      laeuft = false;
+    }
+  }
+
+  mailWeg.melden = melden;
+  return mailWeg;
+
+  async function mailWeg(methode, pfad, url, wer, koerper) {
     if (!pfad.startsWith('/mail/')) return undefined;
     if (wer.mitarbeiter.rolle === 'empfaenger') throw new MailFehler(403, 'E-Mail gibt es nur für Mitarbeiter.');
     const db = wer.db;
     const ich = wer.mitarbeiter.id;
 
-    if (methode === 'GET' && pfad === '/mail/konto') return ohnePasswort(kontoLesen(db, ich));
+    if (methode === 'GET' && pfad === '/mail/konto') {
+      const k = kontoLesen(db, ich);
+      return k ? { ...ohnePasswort(k), meldungen: meldungenAn(db, ich) } : ohnePasswort(k);
+    }
+    if (methode === 'POST' && pfad === '/mail/meldungen') {
+      const an = (await koerper())?.an !== false;
+      tabelle(db);
+      db.prepare('insert into mail_stand (mitarbeiter, aus) values (?, ?) on conflict(mitarbeiter) do update set aus = excluded.aus, uidnext = null, gueltig = null, fehler = 0, naechster = null').run(ich, an ? 0 : 1);
+      return { meldungen: an };
+    }
 
     if (methode === 'POST' && pfad === '/mail/konto') {
       const b = await koerper();
@@ -136,12 +223,15 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
         geheim.verschluesseln(JSON.stringify(neu)),
         new Date().toISOString(),
       );
-      return { ...ohnePasswort(neu), ordner: liste };
+      // Anderes Postfach oder neue Anmeldung: ab jetzt zählen, nichts Altes melden.
+      db.prepare('update mail_stand set uidnext = null, gueltig = null, fehler = 0, naechster = null where mitarbeiter = ?').run(ich);
+      return { ...ohnePasswort(neu), ordner: liste, meldungen: meldungenAn(db, ich) };
     }
 
     if (methode === 'POST' && pfad === '/mail/konto/loeschen') {
       tabelle(db);
       db.prepare('delete from mail_konto where mitarbeiter = ?').run(ich);
+      db.prepare('delete from mail_stand where mitarbeiter = ?').run(ich);
       return {};
     }
 
