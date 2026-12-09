@@ -71,6 +71,13 @@ test('Postfach je Mitarbeiter: einrichten, Passwort nie zurück, anderer sieht e
   assert.equal(r.status, 200, JSON.stringify(r.daten));
   assert.deepEqual(auftraege.at(-1).an, ['kunde@example.org', 'zwei@example.org']);
   assert.equal(auftraege.at(-1).html, undefined, 'ohne HTML nur Text');
+  assert.equal(auftraege.at(-1).lesebestaetigung, undefined, 'ohne Bitte keine Lesebestätigung');
+
+  // Lesebestätigung: nur ein echtes true geht an den Helfer (er setzt Disposition-Notification-To).
+  await rufe('/mail/senden', { token: a.token, body: { an: 'kunde@example.org', betreff: 'Angebot', text: 'Guten Tag', lesebestaetigung: true } });
+  assert.equal(auftraege.at(-1).lesebestaetigung, true);
+  await rufe('/mail/senden', { token: a.token, body: { an: 'kunde@example.org', betreff: 'Angebot', text: 'Guten Tag', lesebestaetigung: 'ja' } });
+  assert.equal(auftraege.at(-1).lesebestaetigung, undefined);
 
   // Gestaltete Mail: HTML und Logo gehen an den Helfer; nur Bilder, Content-ID bereinigt.
   r = await rufe('/mail/senden', {

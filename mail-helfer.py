@@ -314,6 +314,9 @@ def senden(k: dict, a: dict) -> dict:
     if a.get("antwortAuf"):
         msg["In-Reply-To"] = a["antwortAuf"]
         msg["References"] = a.get("referenzen") or a["antwortAuf"]
+    if a.get("lesebestaetigung") is True:
+        # Bitte um Lesebestätigung (RFC 8098); ob eine kommt, entscheidet das Mailprogramm des Empfängers.
+        msg["Disposition-Notification-To"] = absender
     msg.set_content(a.get("text") or "")
     # Gestaltete Fassung (Beleg im Briefpapier): multipart/alternative aus Text und HTML; Bilder (Logo)
     # hängen am HTML als multipart/related mit Content-ID, inline und ohne Dateiname — kein Anhang.

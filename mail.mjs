@@ -17,8 +17,9 @@
 //   GET  /mail/anhang?ordner=&uid=&nr=     → { name, typ, daten }  Base64
 //   POST /mail/markieren {ordner, uid, gelesen}
 //   POST /mail/loeschen  {ordner, uid}      → in den Papierkorb (wo es einen gibt)
-//   POST /mail/senden    {an[], cc?[], betreff, text, html?, eingebettet?[{cid, typ, daten}], antwortAuf?, referenzen?, antwortUid?, antwortOrdner?, anhaenge?[{name, typ, daten}]}
+//   POST /mail/senden    {an[], cc?[], betreff, text, html?, eingebettet?[{cid, typ, daten}], antwortAuf?, referenzen?, antwortUid?, antwortOrdner?, anhaenge?[{name, typ, daten}], lesebestaetigung?}
 //                        html: gestaltete Fassung (multipart/alternative); eingebettet: Bilder dazu über cid: (Logo)
+//                        lesebestaetigung: Kopfzeile Disposition-Notification-To an den Absender (RFC 8098)
 
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -207,6 +208,7 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
         antwortUid: b.antwortUid ? uidVon(b.antwortUid) : undefined,
         antwortOrdner: b.antwortOrdner ? ordnerVon(b.antwortOrdner) : undefined,
         anhaenge,
+        ...(b.lesebestaetigung === true ? { lesebestaetigung: true } : {}),
       });
     }
     throw new MailFehler(404, 'Unbekannter Mail-Aufruf');
