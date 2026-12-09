@@ -67,6 +67,26 @@ test('Postfach je Mitarbeiter: einrichten, Passwort nie zurück, anderer sieht e
   antwortVon = (x) => (x.aktion === 'liste' ? { ok: true, gesamt: 1, mails: [{ uid: 7, betreff: 'Hallo' }] } : { ok: true, messageId: '<1@muster.de>' });
   r = await rufe('/mail/liste?ordner=INBOX', { token: a.token });
   assert.equal(r.daten.mails[0].betreff, 'Hallo');
+  assert.equal(auftraege.at(-1).suche, undefined, 'ohne Suche kein Suchwort');
+
+  // Suchen und Verschieben: Suchwort gekürzt an den Helfer, Zielordner Pflicht.
+  await rufe(`/mail/liste?ordner=INBOX&suche=${encodeURIComponent('  Müller ')}`, { token: a.token });
+  assert.equal(auftraege.at(-1).suche, 'Müller');
+  antwortVon = () => ({ ok: true });
+  r = await rufe('/mail/verschieben', { token: a.token, body: { ordner: 'INBOX', uid: 7, ziel: 'Archiv/2026' } });
+  assert.equal(r.status, 200, JSON.stringify(r.daten));
+  assert.deepEqual([auftraege.at(-1).aktion, auftraege.at(-1).ordner, auftraege.at(-1).uid, auftraege.at(-1).ziel], ['verschieben', 'INBOX', 7, 'Archiv/2026']);
+  assert.equal((await rufe('/mail/verschieben', { token: a.token, body: { ordner: 'INBOX', ziel: 'Archiv' } })).status, 400);
+  antwortVon = (x) => (x.aktion === 'liste' ? { ok: true, gesamt: 1, mails: [{ uid: 7, betreff: 'Hallo' }] } : { ok: true, messageId: '<1@muster.de>' });
+
+  // Anhänge bis 25 MB (Base64 gut 33 Mio. Zeichen) kommen durch, mehr nicht.
+  const anhang = (zeichen) => ({ an: 'kunde@example.org', betreff: 'Pläne', text: 'Anbei', anhaenge: [{ name: 'plan.pdf', typ: 'application/pdf', daten: 'A'.repeat(zeichen) }] });
+  r = await rufe('/mail/senden', { token: a.token, body: anhang(34_000_000) });
+  assert.equal(r.status, 200, JSON.stringify(r.daten));
+  assert.equal(auftraege.at(-1).anhaenge[0].daten.length, 34_000_000);
+  r = await rufe('/mail/senden', { token: a.token, body: anhang(36_000_000) });
+  assert.equal(r.status, 413);
+
   r = await rufe('/mail/senden', { token: a.token, body: { an: 'kunde@example.org; zwei@example.org', betreff: 'Angebot', text: 'Guten Tag' } });
   assert.equal(r.status, 200, JSON.stringify(r.daten));
   assert.deepEqual(auftraege.at(-1).an, ['kunde@example.org', 'zwei@example.org']);

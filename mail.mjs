@@ -19,11 +19,12 @@
 //   POST /mail/meldungen {an}              → { meldungen }  Mitteilung bei neuer Mail (Vorgabe an)
 //   GET  /mail/ordner                      → { ordner: [{ pfad, name, rolle }] }
 //   GET  /mail/ungelesen                   → { ungelesen }  (Posteingang, für die Glocke)
-//   GET  /mail/liste?ordner=&vor=<uid>     → { gesamt, mails: [{ uid, von, an, betreff, datum, gelesen, beantwortet, anhang }] }
+//   GET  /mail/liste?ordner=&vor=<uid>&suche= → { gesamt, mails: [{ uid, von, an, betreff, datum, gelesen, beantwortet, anhang }] }
 //   GET  /mail/nachricht?ordner=&uid=      → { uid, von, an, cc, betreff, datum, text, anhaenge, messageId, referenzen }
 //   GET  /mail/anhang?ordner=&uid=&nr=     → { name, typ, daten }  Base64
 //   POST /mail/markieren {ordner, uid, gelesen}
 //   POST /mail/loeschen  {ordner, uid}      → in den Papierkorb (wo es einen gibt)
+//   POST /mail/verschieben {ordner, uid, ziel} → in einen anderen Ordner des Postfachs
 //   POST /mail/senden    {an[], cc?[], betreff, text, html?, eingebettet?[{cid, typ, daten}], antwortAuf?, referenzen?, antwortUid?, antwortOrdner?, anhaenge?[{name, typ, daten}], lesebestaetigung?}
 //                        html: gestaltete Fassung (multipart/alternative); eingebettet: Bilder dazu über cid: (Logo)
 //                        lesebestaetigung: Kopfzeile Disposition-Notification-To an den Absender (RFC 8098)
@@ -38,7 +39,9 @@ const HELFER = join(dirname(fileURLToPath(import.meta.url)), 'mail-helfer.py');
 /** Nur die üblichen Mail-Ports — der Server soll sich nicht als Tunnel zu beliebigen Diensten eignen. */
 const IMAP_PORTS = [993, 143];
 const SMTP_PORTS = [465, 587];
-const ANHAENGE_MAX = 10_000_000; // Base64-Zeichen insgesamt, gut 7 MB
+const ANHAENGE_MAX = 35_000_000; // Base64-Zeichen insgesamt, 25 MB Dateien
+/** Größte Anfrage an den Mail-Weg: 25 MB Anhänge in Base64 plus Text und HTML. */
+export const MAIL_KOERPER_MAX = 40 * 1024 * 1024;
 const HTML_MAX = 500_000; // Zeichen der gestalteten Fassung
 
 export class MailFehler extends Error {
@@ -248,7 +251,8 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
     if (methode === 'GET' && pfad === '/mail/ungelesen') return rufen(konto, { aktion: 'ungelesen' });
     if (methode === 'GET' && pfad === '/mail/liste') {
       const vor = url.searchParams.get('vor');
-      return rufen(konto, { aktion: 'liste', ordner: ordnerVon(url.searchParams.get('ordner')), vor: vor ? uidVon(vor) : null });
+      const suche = text(url.searchParams.get('suche'), 100);
+      return rufen(konto, { aktion: 'liste', ordner: ordnerVon(url.searchParams.get('ordner')), vor: vor ? uidVon(vor) : null, ...(suche ? { suche } : {}) });
     }
     if (methode === 'GET' && pfad === '/mail/nachricht') {
       return rufen(konto, { aktion: 'nachricht', ordner: ordnerVon(url.searchParams.get('ordner')), uid: uidVon(url.searchParams.get('uid')) });
@@ -261,6 +265,10 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
     if (methode === 'POST' && pfad === '/mail/markieren') {
       const b = await koerper();
       return rufen(konto, { aktion: 'markieren', ordner: ordnerVon(b.ordner), uid: uidVon(b.uid), gelesen: b.gelesen !== false });
+    }
+    if (methode === 'POST' && pfad === '/mail/verschieben') {
+      const b = await koerper();
+      return rufen(konto, { aktion: 'verschieben', ordner: ordnerVon(b.ordner), uid: uidVon(b.uid), ziel: ordnerVon(b.ziel) });
     }
     if (methode === 'POST' && pfad === '/mail/loeschen') {
       const b = await koerper();
@@ -285,7 +293,7 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
               .filter((d) => d.cid && d.daten && /^image\/(png|jpeg|gif)$/.test(d.typ))
               .slice(0, 5)
           : [];
-      if ([...anhaenge, ...eingebettet].reduce((s, d) => s + d.daten.length, 0) > ANHAENGE_MAX) throw new MailFehler(413, 'Anhänge zusammen höchstens etwa 7 MB.');
+      if ([...anhaenge, ...eingebettet].reduce((s, d) => s + d.daten.length, 0) > ANHAENGE_MAX) throw new MailFehler(413, 'Anhänge zusammen höchstens 25 MB.');
       return rufen(konto, {
         aktion: 'senden',
         an,

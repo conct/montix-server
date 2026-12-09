@@ -57,7 +57,11 @@ def imap_verbinden(k: dict) -> imaplib.IMAP4:
 
 
 def ordner_kodieren(name: str) -> str:
-    """Ordnername für IMAP: modifiziertes UTF-7 (RFC 3501) und in Anführungszeichen."""
+    """Ordnername für IMAP: modifiziertes UTF-7 (RFC 3501) und in Anführungszeichen. Pfade aus LIST
+    sind schon so kodiert (nur ASCII) und gehen unverändert hinaus — nochmal kodiert würde aus
+    „Entw&APw-rfe“ (Entwürfe) „Entw&-APw-rfe“, und der Ordner wäre nicht zu finden."""
+    if name.isascii():
+        return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
     aus, puffer = [], []
 
     def leeren():
@@ -157,12 +161,34 @@ def datum_iso(text) -> str:
         return ""
 
 
-def liste(m, ordner: str, vor: int | None) -> dict:
+def suchen(m, suche: str, vor: int | None) -> list[int]:
+    """UIDs, deren Absender oder Betreff `suche` enthält (IMAP SEARCH, der Mailserver sucht selbst).
+    Reine ASCII-Suche als ein Befehl mit OR; sonst je Feld ein Befehl mit UTF-8-Literal (imaplib
+    kann nur ein Literal je Befehl)."""
+    bereich = ["UID", f"1:{vor - 1}"] if vor else []
+    if suche.isascii():
+        wort = '"' + suche.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        typ, daten = m.uid("search", None, *bereich, "OR", "FROM", wort, "SUBJECT", wort)
+        return [int(u) for u in (daten[0] or b"").split()]
+    uids: set[int] = set()
+    for feld in ("FROM", "SUBJECT"):
+        m.literal = suche.encode("utf-8")
+        typ, daten = m.uid("search", "CHARSET", "UTF-8", *bereich, feld)
+        uids.update(int(u) for u in (daten[0] or b"").split())
+    return sorted(uids)
+
+
+def liste(m, ordner: str, vor: int | None, suche: str = "") -> dict:
     gesamt = waehlen(m, ordner)
     if not gesamt:
         return {"gesamt": 0, "mails": []}
-    typ, daten = m.uid("search", None, "ALL" if not vor else f"UID 1:{vor - 1}")
-    uids = [int(u) for u in (daten[0] or b"").split()]
+    if suche:
+        uids = suchen(m, suche, vor)
+    else:
+        typ, daten = m.uid("search", None, "ALL" if not vor else f"UID 1:{vor - 1}")
+        uids = [int(u) for u in (daten[0] or b"").split()]
+    if vor:
+        uids = [u for u in uids if u < vor]
     uids = sorted(uids)[-LISTE_MAX:]
     if not uids:
         return {"gesamt": gesamt, "mails": []}
@@ -324,6 +350,21 @@ def markieren(m, ordner: str, uid: int, gelesen: bool) -> dict:
     return {}
 
 
+def verschieben(m, ordner: str, uid: int, ziel: str) -> dict:
+    """In einen anderen Ordner: kopieren, im alten löschen (wie loeschen, ohne MOVE-Erweiterung)."""
+    if ziel == ordner:
+        return {}
+    if not any(o["pfad"] == ziel for o in ordner_liste(m)):
+        raise Fehler(f"Ordner „{ziel}“ nicht gefunden.")
+    waehlen(m, ordner, nur_lesen=False)
+    typ, _ = m.uid("copy", str(uid), ordner_kodieren(ziel))
+    if typ != "OK":
+        raise Fehler("Verschieben fehlgeschlagen.")
+    m.uid("store", str(uid), "+FLAGS", "(\\Deleted)")
+    m.expunge()
+    return {}
+
+
 def loeschen(m, ordner: str, uid: int) -> dict:
     papierkorb = ordner_mit_rolle(m, "papierkorb", ("papierkorb", "trash", "gelöschte elemente", "deleted items", "deleted messages"))
     waehlen(m, ordner, nur_lesen=False)
@@ -431,13 +472,15 @@ def ausfuehren(auftrag: dict) -> dict:
         if aktion == "neu":
             return neu(m, auftrag.get("seit"), auftrag.get("gueltig"))
         if aktion == "liste":
-            return liste(m, auftrag.get("ordner") or "INBOX", auftrag.get("vor"))
+            return liste(m, auftrag.get("ordner") or "INBOX", auftrag.get("vor"), (auftrag.get("suche") or "").strip()[:100])
         if aktion == "nachricht":
             return nachricht(m, auftrag.get("ordner") or "INBOX", int(auftrag["uid"]))
         if aktion == "anhang":
             return anhang(m, auftrag.get("ordner") or "INBOX", int(auftrag["uid"]), int(auftrag["nr"]))
         if aktion == "markieren":
             return markieren(m, auftrag.get("ordner") or "INBOX", int(auftrag["uid"]), bool(auftrag.get("gelesen")))
+        if aktion == "verschieben":
+            return verschieben(m, auftrag.get("ordner") or "INBOX", int(auftrag["uid"]), str(auftrag["ziel"]))
         if aktion == "loeschen":
             return loeschen(m, auftrag.get("ordner") or "INBOX", int(auftrag["uid"]))
         raise Fehler(f"Unbekannte Aktion {aktion}")

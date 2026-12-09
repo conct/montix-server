@@ -34,7 +34,7 @@ import { abgelaufeneAufraeumen, FreigabeFehler, freigabeWeg, teilenOeffentlich }
 import { erstelleRaeume, RaumFehler } from './raeume.mjs';
 import { offeneZahlungenPruefen, PortalFehler, portalOeffentlich, portalWeg } from './portal.mjs';
 import { alarmZiele, erstelleExpoPush, nachricht as pushNachricht, pushWeg, tokensVon } from './push.mjs';
-import { erstelleMail, MailFehler, pythonHelfer } from './mail.mjs';
+import { erstelleMail, MAIL_KOERPER_MAX, MailFehler, pythonHelfer } from './mail.mjs';
 import { NachrichtFehler, nachrichtenweg } from './nachrichten.mjs';
 import { erstelleRtc } from './rtc.mjs';
 import { erstelleTurn } from './turn.mjs';
@@ -928,7 +928,7 @@ export function erstelleDienst(
 
       // E-Mail je Mitarbeiter — siehe mail.mjs.
       try {
-        const m = await mailWeg(req.method, pfad, url, wer, () => koerper(req));
+        const m = await mailWeg(req.method, pfad, url, wer, () => koerper(req, MAIL_KOERPER_MAX));
         if (m !== undefined) return antwort(res, 200, m);
       } catch (e) {
         if (e instanceof MailFehler) throw new Fehler(e.status, e.message);
