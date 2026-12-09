@@ -72,7 +72,7 @@ Geräte).
 | `MONTIX_PYTHON` | `python3` | Für das Postfach je Mitarbeiter (IMAP/SMTP über `mail-helfer.py`) |
 | `MONTIX_ADRESSEN` | `adressen/adressen.sqlite` | Adressdatei für Adressvorschläge und Orte der Tour-Stopps (siehe unten) |
 | `MONTIX_ADRESSEN_QUELLE` | `https://montix.feif.space/adressen/adressen.sqlite` | Woher `node verwalten.mjs adressen` die Datei holt |
-| `MONTIX_ORS_KEY` | leer | Touren: gemeinsamer Schlüssel für openrouteservice. Gilt nur für Betriebe, die „Lkw-Fahrzeiten“ in den Firmendaten eingeschaltet und keinen eigenen Schlüssel hinterlegt haben (ein eigener geht vor); sonst schätzt der Server aus der Luftlinie |
+| `MONTIX_ORS_KEY` | leer | Touren: gemeinsamer Schlüssel für openrouteservice. Gilt nur für Betriebe, die „Echte Fahrzeiten“ in den Firmendaten eingeschaltet und keinen eigenen Schlüssel hinterlegt haben (ein eigener geht vor); sonst schätzt der Server aus der Luftlinie |
 | `MONTIX_ORS_URL` | `https://api.heigit.org/openrouteservice` | Adresse von openrouteservice (die alte `api.openrouteservice.org` gibt es seit 24.11.2026 nicht mehr); für einen eigenen ORS-Server ändern |
 | `MONTIX_KARTE` | `karte/karte.pmtiles` | Kartendatei für die Touren-Karten (siehe unten) |
 | `MONTIX_DATEN_AUTO` | aus | `an`: neue Karten- und Adressdaten nachts selbst holen (sonst nur Hinweis) |
@@ -88,7 +88,7 @@ Geräte).
 
 - **Push** über den Push-Dienst von Expo (`exp.host`): nur Titel und kurzer Text, etwa
   „Nachricht von Erika“.
-- **Touren**: mit `MONTIX_ORS_KEY` zwei Koordinatenpaare an openrouteservice. Ohne Kartendatei laden die Browser der Disposition und der
+- **Touren und Online-Terminbuchung**: nur mit Schlüssel (eigener des Betriebs oder `MONTIX_ORS_KEY`) und eingeschaltetem Schalter „Echte Fahrzeiten“ Koordinaten an openrouteservice: bei Touren zwei Koordinatenpaare je Abschnitt, bei der Terminbuchung eine Abfrage je Aufruf mit auf 0,01° gerundeten Orten. Ohne Schlüssel schätzt der Server aus der Luftlinie; die Orte sucht er im eigenen Adressverzeichnis. Ohne Kartendatei laden die Browser der Disposition und der
   Empfänger die Kartenbilder von OpenStreetMap.
 - **Barkasse**: die Signaturanfragen an fiskaly, wenn eine TSE eingerichtet ist.
 - **Kartenzahlung und Online-Zahlung im Kundenportal**: Anfragen an Stripe mit dem Schlüssel Ihres Stripe-Kontos, wenn Sie einen hinterlegt haben. Offene Zahlungen fragt der Server bis zu 24 Stunden lang selbst bei Stripe nach.

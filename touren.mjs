@@ -322,7 +322,40 @@ export function erstelleOrtung({ holen = fetch, orsSchluessel = process.env.MONT
     return ergebnis;
   }
 
-  return { geocode, stoppOrt, fahrzeit, ankunftszeiten, schluesselFuer, orsStand, orsSetzen };
+  /**
+   * Online-Terminbuchung: Pkw-Fahrzeiten in Sekunden vom Kunden zu jedem Ziel, in EINER Abfrage
+   * (openrouteservice-Matrix), oder null ohne Schlüssel/Schalter oder bei einem Fehler (dann schätzt der
+   * Aufrufer). Die Koordinaten gehen auf zwei Nachkommastellen gerundet hinaus (etwa ein Kilometer),
+   * ohne Namen oder Anschrift.
+   */
+  const matrixCache = new Map();
+  async function pkwFahrzeiten(db, von, ziele) {
+    const schluessel = schluesselFuer(db);
+    if (!schluessel || !ziele.length) return null;
+    const rund = (o) => [Math.round(o.lon * 100) / 100, Math.round(o.lat * 100) / 100];
+    const orte = [rund(von), ...ziele.slice(0, 200).map(rund)];
+    const k = JSON.stringify(orte);
+    const c = matrixCache.get(k);
+    if (c && Date.now() - c.zeit < 10 * 60_000) return c.sek;
+    try {
+      const r = await holen(`${orsAdresse}/v2/matrix/driving-car`, {
+        method: 'POST',
+        headers: { authorization: schluessel, 'content-type': 'application/json' },
+        body: JSON.stringify({ locations: orte, sources: [0], metrics: ['duration'] }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const zeile = r.ok ? (await r.json())?.durations?.[0] : null;
+      if (!Array.isArray(zeile) || zeile.length !== orte.length) return null;
+      const sek = zeile.slice(1).map((x) => (Number.isFinite(x) ? x : null));
+      matrixCache.set(k, { sek, zeit: Date.now() });
+      if (matrixCache.size > 2000) matrixCache.clear();
+      return sek;
+    } catch {
+      return null;
+    }
+  }
+
+  return { geocode, stoppOrt, fahrzeit, ankunftszeiten, pkwFahrzeiten, schluesselFuer, orsStand, orsSetzen };
 }
 
 // ---------------------------------------------------------------------------------------------

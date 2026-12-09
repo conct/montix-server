@@ -30,10 +30,17 @@
 //   POST /buchung/absagen {id, grund?}         bestätigte Buchung absagen (Termin wird entfernt bzw. markiert)
 //   GET  /buchung/foto?id=             → { typ, daten(base64) }
 // Öffentlich (noindex):
-//   GET  /buchen/<schlüssel>[?leistung=&ab=|&start=]   Leistungen, freie Zeiten, Formular
+//   GET  /buchen/<schlüssel>[?leistung=&plz=&ab=|&start=]   Leistungen, Postleitzahl, freie Zeiten, Formular
 //   POST /buchen/<schlüssel>                           Buchung absenden (multipart, Feld „foto“)
 //   GET  /gebucht/<schlüssel>[?code=|?verschieben=1&ab=]   eigene Buchung: Stand, bestätigen, absagen, verschieben
 //   POST /gebucht/<schlüssel>  aktion=bestaetigen&code= | aktion=absagen | aktion=verschieben&start=&marke=
+//
+// Fahrzeit zwischen Kunden: Bei Leistungen beim Kunden (`beimKunden`, Vorgabe) fragt die Seite zuerst die
+// Postleitzahl. Zu jedem anderen Termin derselben Person kommt dann die Fahrzeit zum Puffer hinzu — geschätzt
+// aus der Luftlinie (Orte aus dem eigenen Adressverzeichnis, nichts verlässt den Server), oder mit eigenem
+// openrouteservice-Schlüssel und eingeschaltetem Schalter „Echte Fahrzeiten“ (Feld lkwFahrzeiten) als Pkw-Fahrzeit (eine
+// Matrix-Abfrage, Koordinaten auf etwa einen Kilometer gerundet). Orte der Termine: Ankunftsstempel, Ort
+// oder Anschrift des Kunden, Adresse der Online-Buchung; ohne Ort zählt nur der Puffer.
 //
 // Gespeichert: Name, Telefon, E-Mail, Adresse, Anliegen, Foto — nur für diese Buchung. Gelöscht 30 Tage nach
 // dem Termin bzw. 30 Tage nach Absage oder Ablehnung; unbestätigte nach Ablauf (60 Minuten) am nächsten
@@ -41,11 +48,12 @@
 
 import { randomBytes } from 'node:crypto';
 
+import { ortVon, suchen } from './adressen.mjs';
 import { erstelleGeheim } from './geheim.mjs';
 import { pythonHelfer } from './mail.mjs';
 import { nachricht as pushNachricht, tokensVon } from './push.mjs';
 import { formularMitDatei } from './raeume.mjs';
-import { belegung, buchbar, feiertageIm, freieZeiten, jetztLokal, leistungPruefen, minuten, personWaehlen, plusTage, wochentag } from './terminbuchung-zeiten.mjs';
+import { belegung, buchbar, fahrtSchaetzen, feiertageIm, freieZeiten, fuenfMin, jetztLokal, leistungPruefen, minuten, personWaehlen, plusTage, wochentag } from './terminbuchung-zeiten.mjs';
 
 export const AUFBEWAHRUNG_TAGE = 30;
 const BESTAETIGEN_MIN = 60;
@@ -129,10 +137,76 @@ function personenFuer(db, leistung) {
   return leistung.mitarbeiter.length ? leistung.mitarbeiter.filter((p) => alle.includes(p)) : alle;
 }
 
+// ——— Orte für die Fahrzeit ———
+
+const ortOk = (o) => o && Number.isFinite(o.lat) && Number.isFinite(o.lon) && Math.abs(o.lat) <= 90 && Math.abs(o.lon) <= 180 && !(o.lat === 0 && o.lon === 0);
+const ortSchluessel = (o) => `${o.lat.toFixed(4)},${o.lon.toFixed(4)}`;
+export const PLZ = /^\d{5}$/;
+
+/** Ort einer deutschen Postleitzahl aus dem eigenen Adressverzeichnis, sonst null. */
+export function ortZurPlz(plz) {
+  if (!PLZ.test(String(plz ?? ''))) return null;
+  const t = suchen(plz, { tippen: false, land: 'de', grenze: 1 })[0];
+  return t && t.plz === plz ? { lat: t.lat, lon: t.lon } : null;
+}
+
+/** Ort zu einer Adresse als Text („Straße, PLZ Ort“): erst die ganze Adresse, dann die Postleitzahl. */
+export function ortZurAdresse(text) {
+  const a = String(text ?? '').trim();
+  if (a.length < 4) return null;
+  const t = suchen(a, { tippen: false, grenze: 1 })[0];
+  if (t) return { lat: t.lat, lon: t.lon };
+  const plz = a.match(/\b(\d{5})\b/)?.[1];
+  return plz ? ortZurPlz(plz) : null;
+}
+
+/** Wo ein Termin stattfindet: Ankunftsstempel, Ort oder Anschrift des Kunden, Adresse der Online-Buchung. */
+function terminOrt(db, t, cache) {
+  const stempel = t.ankunft?.ort ?? Object.values(t.tage ?? {}).find((x) => ortOk(x?.ankunft?.ort))?.ankunft?.ort;
+  if (ortOk(stempel)) return { lat: stempel.lat, lon: stempel.lon };
+  const merken = (k, f) => {
+    if (!cache.has(k)) cache.set(k, f());
+    return cache.get(k);
+  };
+  if (t.kundeId) {
+    const o = merken(`k|${t.kundeId}`, () => {
+      const k = daten(db, 'kunden', t.kundeId);
+      if (ortOk(k?.ort)) return { lat: k.ort.lat, lon: k.ort.lon };
+      const a = k?.party?.address;
+      if (!a) return null;
+      const t2 = ortVon({ strasse: a.line1 ?? '', plz: a.postcode ?? '', ort: a.city ?? '', land: a.countryCode ? a.countryCode.toLowerCase() : undefined });
+      return t2 ? { lat: t2.lat, lon: t2.lon } : null;
+    });
+    if (o) return o;
+  }
+  if (t.buchung?.id) {
+    return merken(`b|${t.buchung.id}`, () => ortZurAdresse(db.prepare('select adresse from buchungen where id = ?').get(t.buchung.id)?.adresse));
+  }
+  return null;
+}
+
+/**
+ * Pkw-Fahrzeiten über openrouteservice (nur mit Schlüssel und Schalter des Betriebs), als Funktion
+ * ort → Minuten|null für eingabeFuer({ fahrtMin }). Asynchron — deshalb VOR der eigentlichen Prüfung holen,
+ * damit Prüfen und Eintragen weiter ohne await dazwischen laufen.
+ */
+export async function fahrtMessen(db, ortung, leistung, firma, kundeOrt, jetzt) {
+  if (!kundeOrt || !ortung?.pkwFahrzeiten) return null;
+  const { belegt } = eingabeFuer(db, leistung, firma, { jetzt, kundeOrt });
+  const orte = [...new Map(belegt.filter((b) => b.ort).map((b) => [ortSchluessel(b.ort), b.ort])).values()];
+  if (!orte.length) return null;
+  const sek = await ortung.pkwFahrzeiten(db, kundeOrt, orte);
+  if (!sek) return null;
+  const m = new Map(orte.map((o, i) => [ortSchluessel(o), Number.isFinite(sek[i]) ? fuenfMin(sek[i] / 60) : null]));
+  return (o) => m.get(ortSchluessel(o)) ?? null;
+}
+
 /**
  * Alles, was freieZeiten() braucht, aus der Datenbank. `ohne` = eigene Buchung beim Verschieben (zählt nicht mit).
+ * `kundeOrt` = wo der neue Termin stattfindet: dann zählt zu anderen Terminen die Fahrzeit (`fahrtMin` aus
+ * fahrtMessen, sonst geschätzt).
  */
-export function eingabeFuer(db, leistung, firma, { jetzt = jetztLokal(), ohne = null, tage = leistung.fensterTage + 1 } = {}) {
+export function eingabeFuer(db, leistung, firma, { jetzt = jetztLokal(), ohne = null, tage = leistung.fensterTage + 1, kundeOrt = null, fahrtMin = null } = {}) {
   const von = jetzt.slice(0, 10);
   const bis = plusTage(von, Math.max(tage, leistung.fensterTage + 1));
   const termine = db
@@ -146,11 +220,18 @@ export function eingabeFuer(db, leistung, firma, { jetzt = jetztLokal(), ohne = 
     .map((z) => JSON.parse(z.inhalt));
   const jetztIsoWert = jetztIso();
   const buchungen = db
-    .prepare("select id, person, start, dauer from buchungen where (status = 'anfrage' or (status = 'unbestaetigt' and ablauf > ?)) and start >= ?")
+    .prepare("select id, person, start, dauer, adresse from buchungen where (status = 'anfrage' or (status = 'unbestaetigt' and ablauf > ?)) and start >= ?")
     .all(jetztIsoWert, von)
     .filter((b) => b.id !== ohne?.id);
+  let fahrt = null;
+  if (ortOk(kundeOrt)) {
+    const cache = new Map();
+    for (const t of termine) t._ort = terminOrt(db, t, cache);
+    for (const b of buchungen) b._ort = ortZurAdresse(b.adresse);
+    fahrt = (o) => fahrtMin?.(o) ?? fahrtSchaetzen(kundeOrt, o);
+  }
   const { belegt, abwesend } = belegung({ termine, zeiten, buchungen, von, bis });
-  return { leistung, personen: personenFuer(db, leistung), belegt, abwesend, feiertage: feiertageIm(von, bis, firma.region), jetzt };
+  return { leistung, personen: personenFuer(db, leistung), belegt, abwesend, feiertage: feiertageIm(von, bis, firma.region), fahrt, jetzt };
 }
 
 function pushAnBetrieb(db, push, person, titel, text) {
@@ -542,19 +623,38 @@ function datenschutzHtml(firma, e) {
   return `<p class="grau"><small>Verantwortlich für Ihre Angaben ist ${esc(firma.name)}. Wir verwenden sie nur für diesen Termin. Die Buchungsdaten werden ${AUFBEWAHRUNG_TAGE} Tage nach dem Termin gelöscht; ein bestätigter Termin steht danach im Kalender des Betriebs wie jeder andere Auftrag. Montix verarbeitet die Angaben im Auftrag.${e.datenschutzUrl ? ` Mehr in der <a href="${esc(e.datenschutzUrl)}" target="_blank" rel="noopener">Datenschutzerklärung</a>.` : ''}</small></p>`;
 }
 
-function formularHtml(firma, e, leistung, start, marke, fehler, alt = {}) {
+/** Postleitzahl als Teil eines Links: „&plz=01067“, ohne Angabe „&plz=-“, bei Leistungen im Betrieb leer. */
+const plzTeil = (plz) => (plz ? `&plz=${encodeURIComponent(plz)}` : '');
+
+/** Erster Schritt bei Leistungen beim Kunden: Postleitzahl, damit nur erreichbare Zeiten erscheinen. */
+function plzHtml(firma, e, leistung, { fehler, wert, zurueck }) {
+  return `${kopfHtml(firma, e)}${fehler ? `<div class="fehler">${esc(fehler)}</div>` : ''}<div class="karte"><h2>${esc(leistung.name)}</h2><p class="grau">${leistung.dauerMin} Minuten${leistung.beschreibung ? ` · ${esc(leistung.beschreibung)}` : ''}</p>${zurueck}
+<form method="get" action=""><input type="hidden" name="leistung" value="${esc(leistung.id)}">
+<label>Ihre Postleitzahl (wo wir hinkommen sollen)</label><input type="text" name="plz" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required autocomplete="postal-code" value="${esc(wert)}">
+<p class="grau"><small>Damit wir nur Zeiten anbieten, zu denen wir auch rechtzeitig bei Ihnen sein können.</small></p>
+<p><button>Freie Zeiten ansehen</button></p></form>
+<p class="grau"><small>Nicht in Deutschland? <a href="?leistung=${encodeURIComponent(leistung.id)}&plz=-">Ohne Postleitzahl weiter</a></small></p></div>`;
+}
+
+function formularHtml(firma, e, leistung, start, marke, fehler, alt = {}, plz = '') {
   const mitMail = !!e.postfach;
+  const beimKunden = leistung.beimKunden !== false;
+  const mitPlz = PLZ.test(plz);
+  const adressFelder = !beimKunden
+    ? ''
+    : `<label>Straße und Hausnummer (wo wir hinkommen sollen) *</label><input type="text" name="strasse" required maxlength="120" autocomplete="street-address" value="${esc(alt.strasse)}">
+<label>${mitPlz ? `Ort (PLZ ${esc(plz)})` : 'Postleitzahl und Ort'} *</label><input type="text" name="ort" required maxlength="80" autocomplete="${mitPlz ? 'address-level2' : 'postal-code'}" value="${esc(alt.ort)}">
+${mitPlz ? `<p class="grau"><small><a href="?leistung=${encodeURIComponent(leistung.id)}">andere Postleitzahl</a></small></p>` : ''}`;
   return `${kopfHtml(firma, e)}${fehler ? `<div class="fehler">${esc(fehler)}</div>` : ''}
-<div class="karte"><h2>${esc(leistung.name)}</h2><p class="gross">${esc(wannText(start, leistung.dauerMin))}</p><p><a href="?leistung=${encodeURIComponent(leistung.id)}&ab=${start.slice(0, 10)}">andere Zeit wählen</a></p></div>
+<div class="karte"><h2>${esc(leistung.name)}</h2><p class="gross">${esc(wannText(start, leistung.dauerMin))}</p><p><a href="?leistung=${encodeURIComponent(leistung.id)}${plzTeil(plz)}&ab=${start.slice(0, 10)}">andere Zeit wählen</a></p></div>
 <div class="karte"><form method="post" action="" enctype="multipart/form-data">
-<input type="hidden" name="leistung" value="${esc(leistung.id)}"><input type="hidden" name="start" value="${esc(start)}"><input type="hidden" name="marke" value="${esc(marke)}">
+<input type="hidden" name="leistung" value="${esc(leistung.id)}"><input type="hidden" name="start" value="${esc(start)}"><input type="hidden" name="marke" value="${esc(marke)}"><input type="hidden" name="plz" value="${esc(plz)}">
 <div class="honig" aria-hidden="true"><label>Website</label><input type="text" name="webseite" tabindex="-1" autocomplete="off"></div>
 <label>Ihr Name *</label><input type="text" name="name" required maxlength="80" autocomplete="name" value="${esc(alt.name)}">
 <label>Telefon</label><input type="tel" name="telefon" maxlength="40" autocomplete="tel" value="${esc(alt.telefon)}">
 <label>E-Mail${mitMail ? ' (für die Bestätigung)' : ''}</label><input type="email" name="email" maxlength="200" autocomplete="email" value="${esc(alt.email)}">
 <p class="grau"><small>Bitte Telefon oder E-Mail angeben, damit wir Sie erreichen.</small></p>
-<label>Adresse (wo wir hinkommen sollen)</label><input type="text" name="adresse" maxlength="200" autocomplete="street-address" value="${esc(alt.adresse)}">
-<label>Worum geht es?</label><textarea name="anliegen" maxlength="2000">${esc(alt.anliegen)}</textarea>
+${adressFelder}<label>Worum geht es?</label><textarea name="anliegen" maxlength="2000">${esc(alt.anliegen)}</textarea>
 <label>Foto (freiwillig, höchstens 8 MB)</label><input type="file" name="foto" accept="image/jpeg,image/png,image/webp">
 <label><input type="checkbox" name="einwilligung" value="1" required> Ich bin einverstanden, dass ${esc(firma.name)} meine Angaben für diesen Termin verarbeitet. *</label>
 ${datenschutzHtml(firma, e)}
@@ -590,13 +690,13 @@ const formularFehler = (e) => e instanceof BuchungFehler || (e?.status >= 400 &&
  * Optionen: push, post (Mail über das Postfach des Betriebs), basis (öffentliche Adresse für Links in Mails),
  * geheim (Formularmarken), mindestMs (Mindestzeit zum Ausfüllen, Tests 0), jetzt (lokale Zeit, Tests).
  */
-export async function buchungOeffentlich(speicher, req, res, pfad, url, { push = null, post = null, basis = '', geheim, mindestMs = 3000, jetzt = () => jetztLokal() } = {}) {
+export async function buchungOeffentlich(speicher, req, res, pfad, url, { push = null, post = null, basis = '', geheim, mindestMs = 3000, jetzt = () => jetztLokal(), ortung = null } = {}) {
   const m = pfad.match(/^\/(buchen|gebucht)\/([A-Za-z0-9_-]+)$/);
   if (!m) return false;
   if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'HEAD') return false;
   const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
 
-  if (m[1] === 'gebucht') return eigeneBuchung(speicher, req, res, m[2], url, { push, post, basis, geheim, mindestMs, jetzt, ip });
+  if (m[1] === 'gebucht') return eigeneBuchung(speicher, req, res, m[2], url, { push, post, basis, geheim, mindestMs, jetzt, ip, ortung });
 
   const gefunden = findeLink(speicher, m[2]);
   if (!gefunden || !gefunden.e.aktiv) return fehlerSeite(res, 404, 'Die Online-Buchung gibt es hier nicht (mehr). Bitte rufen Sie den Betrieb an.');
@@ -617,13 +717,17 @@ export async function buchungOeffentlich(speicher, req, res, pfad, url, { push =
     const leistung = leistungen.find((l) => l.id === f.get('leistung'));
     const start = String(f.get('start') ?? '');
     if (!leistung || !START.test(start)) return fehlerSeite(res, 400, 'Diese Leistung ist nicht mehr buchbar.');
-    const alt = { name: kurz(f.get('name'), 80), telefon: kurz(f.get('telefon'), 40), email: kurz(f.get('email'), 200).toLowerCase(), adresse: kurz(f.get('adresse'), 200), anliegen: kurz(f.get('anliegen'), 2000) };
-    const nochmal = (status, text) => seite(res, status, rahmen(`${firma.name} – Termin buchen`, formularHtml(firma, e, leistung, start, markeMachen(geheim, leistung.id, start), text, alt)));
+    const beimKunden = leistung.beimKunden !== false;
+    const plz = beimKunden && PLZ.test(String(f.get('plz') ?? '')) ? String(f.get('plz')) : beimKunden ? '-' : '';
+    const alt = { name: kurz(f.get('name'), 80), telefon: kurz(f.get('telefon'), 40), email: kurz(f.get('email'), 200).toLowerCase(), strasse: kurz(f.get('strasse'), 120), ort: kurz(f.get('ort'), 80), anliegen: kurz(f.get('anliegen'), 2000) };
+    alt.adresse = beimKunden ? [alt.strasse, [PLZ.test(plz) ? plz : '', alt.ort].filter(Boolean).join(' ')].filter(Boolean).join(', ').slice(0, 200) : '';
+    const nochmal = (status, text) => seite(res, status, rahmen(`${firma.name} – Termin buchen`, formularHtml(firma, e, leistung, start, markeMachen(geheim, leistung.id, start), text, alt, plz)));
     // Honeypot gefüllt oder Marke falsch/zu schnell: freundlich so tun, als wäre nichts — keine Buchung.
     if (kurz(f.get('webseite'), 200) || !markePruefen(geheim, f.get('marke'), leistung.id, start, mindestMs)) return nochmal(400, 'Bitte das Formular noch einmal absenden.');
     if (zuViel(ip)) return fehlerSeite(res, 429, 'Von hier kamen gerade viele Buchungen. Bitte später noch einmal oder telefonisch.');
     if (!alt.name) return nochmal(400, 'Bitte Ihren Namen eintragen.');
     if (!alt.telefon && !alt.email) return nochmal(400, 'Bitte Telefon oder E-Mail angeben, damit wir Sie erreichen.');
+    if (beimKunden && (!alt.strasse || !alt.ort)) return nochmal(400, 'Bitte die Adresse angeben, wo wir hinkommen sollen.');
     if (alt.email && !emailOk(alt.email)) return nochmal(400, 'Die E-Mail-Adresse sieht nicht richtig aus.');
     if (f.get('einwilligung') !== '1') return nochmal(400, 'Bitte das Häkchen zur Einwilligung setzen.');
     const foto = f.datei?.daten?.length ? f.datei : null;
@@ -632,10 +736,13 @@ export async function buchungOeffentlich(speicher, req, res, pfad, url, { push =
     const offen = db.prepare("select count(*) as n from buchungen where status in ('anfrage', 'unbestaetigt')").get().n;
     if (offen >= OFFEN_MAX) return fehlerSeite(res, 503, 'Zurzeit sind sehr viele Anfragen offen. Bitte rufen Sie uns an.');
 
-    // Noch frei? (Gleichzeitig zwei Kunden: die Prüfung und das Eintragen laufen ohne await dazwischen.)
-    const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetzt() });
+    // Noch frei? (Gleichzeitig zwei Kunden: die Prüfung und das Eintragen laufen ohne await dazwischen —
+    // die Fahrzeiten von openrouteservice kommen deshalb vorher.)
+    const kundeOrt = beimKunden ? ortZurPlz(plz) : null;
+    const fahrtMin = await fahrtMessen(db, ortung, leistung, firma, kundeOrt, jetzt());
+    const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetzt(), kundeOrt, fahrtMin });
     const frei = buchbar(eingabe, start);
-    if (!frei.length) return seite(res, 409, rahmen(`${firma.name} – Termin buchen`, `${kopfHtml(firma, e)}<div class="fehler">Diese Zeit ist inzwischen vergeben. Bitte eine andere wählen.</div><div class="karte"><a href="?leistung=${encodeURIComponent(leistung.id)}&ab=${start.slice(0, 10)}">Freie Zeiten ansehen</a></div>`));
+    if (!frei.length) return seite(res, 409, rahmen(`${firma.name} – Termin buchen`, `${kopfHtml(firma, e)}<div class="fehler">Diese Zeit ist inzwischen vergeben. Bitte eine andere wählen.</div><div class="karte"><a href="?leistung=${encodeURIComponent(leistung.id)}${plzTeil(plz)}&ab=${start.slice(0, 10)}">Freie Zeiten ansehen</a></div>`));
     const person = personWaehlen(frei, eingabe.belegt, start.slice(0, 10));
     const mitBestaetigung = !!(e.postfach && post && alt.email && e.emailBestaetigen);
     const status = mitBestaetigung ? 'unbestaetigt' : e.modus === 'direkt' ? 'bestaetigt' : 'anfrage';
@@ -650,7 +757,7 @@ export async function buchungOeffentlich(speicher, req, res, pfad, url, { push =
       puffer: leistung.pufferMin,
       person,
       status,
-      ...alt,
+      name: alt.name,
       telefon: alt.telefon || null,
       email: alt.email || null,
       adresse: alt.adresse || null,
@@ -684,19 +791,31 @@ export async function buchungOeffentlich(speicher, req, res, pfad, url, { push =
     return seite(res, 200, rahmen(titel, `${kopfHtml(firma, e)}<div class="karte"><h2>Was dürfen wir für Sie tun?</h2>${liste}</div>`));
   }
   const jetztWert = jetzt();
+  const zurueckLeistungen = leistungen.length > 1 ? `<p><a href="${esc(schluessel)}">← andere Leistung</a></p>` : '';
+  // Beim Kunden: zuerst die Postleitzahl („-“ = ohne, etwa außerhalb Deutschlands).
+  const beimKunden = leistung.beimKunden !== false;
+  const plzRoh = String(url.searchParams.get('plz') ?? '').trim();
+  if (beimKunden && plzRoh !== '-' && !PLZ.test(plzRoh)) {
+    const fehler = plzRoh ? 'Bitte eine Postleitzahl mit fünf Ziffern eingeben.' : null;
+    return seite(res, fehler ? 400 : 200, rahmen(titel, plzHtml(firma, e, leistung, { fehler, wert: plzRoh.slice(0, 5), zurueck: zurueckLeistungen })));
+  }
+  const plz = beimKunden ? plzRoh : '';
+  const kundeOrt = beimKunden ? ortZurPlz(plz) : null;
+  const fahrtMin = await fahrtMessen(db, ortung, leistung, firma, kundeOrt, jetztWert);
+  const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetztWert, kundeOrt, fahrtMin });
   const start = startLang(url.searchParams.get('start'));
-  const zuLeistung = `${esc(schluessel)}?leistung=${encodeURIComponent(leistung.id)}`;
+  const zuLeistung = `${esc(schluessel)}?leistung=${encodeURIComponent(leistung.id)}${plzTeil(plz)}`;
   if (start) {
-    const frei = buchbar(eingabeFuer(db, leistung, firma, { jetzt: jetztWert }), start);
+    const frei = buchbar(eingabe, start);
     if (!frei.length) return seite(res, 409, rahmen(titel, `${kopfHtml(firma, e)}<div class="fehler">Diese Zeit ist nicht (mehr) frei.</div><div class="karte"><a href="${zuLeistung}&ab=${start.slice(0, 10)}">Freie Zeiten ansehen</a></div>`));
-    return seite(res, 200, rahmen(titel, formularHtml(firma, e, leistung, start, markeMachen(geheim, leistung.id, start))));
+    return seite(res, 200, rahmen(titel, formularHtml(firma, e, leistung, start, markeMachen(geheim, leistung.id, start), null, {}, plz)));
   }
   const ab = TAG.test(url.searchParams.get('ab') ?? '') ? url.searchParams.get('ab') : null;
-  const tage = freieZeiten({ ...eingabeFuer(db, leistung, firma, { jetzt: jetztWert }), ab, tage: 7 });
+  const tage = freieZeiten({ ...eingabe, ab, tage: 7 });
   const heute = jetztWert.slice(0, 10);
   const liste = tageHtml(tage, { zeitHref: (s) => `${zuLeistung}&start=${s}`, blaettern: (x) => (x ? `${zuLeistung}&ab=${x}` : zuLeistung), ab, heute, letzter: plusTage(heute, leistung.fensterTage) });
-  const zurueckLeistungen = leistungen.length > 1 ? `<p><a href="${esc(schluessel)}">← andere Leistung</a></p>` : '';
-  return seite(res, 200, rahmen(titel, `${kopfHtml(firma, e)}<div class="karte"><h2>${esc(leistung.name)}</h2><p class="grau">${leistung.dauerMin} Minuten${leistung.beschreibung ? ` · ${esc(leistung.beschreibung)}` : ''}</p>${zurueckLeistungen}${liste}</div>`));
+  const ortZeile = beimKunden ? `<p class="grau"><small>${PLZ.test(plz) ? `Für PLZ ${esc(plz)} · ` : ''}<a href="${esc(schluessel)}?leistung=${encodeURIComponent(leistung.id)}">${PLZ.test(plz) ? 'ändern' : 'Postleitzahl angeben'}</a></small></p>` : '';
+  return seite(res, 200, rahmen(titel, `${kopfHtml(firma, e)}<div class="karte"><h2>${esc(leistung.name)}</h2><p class="grau">${leistung.dauerMin} Minuten${leistung.beschreibung ? ` · ${esc(leistung.beschreibung)}` : ''}</p>${zurueckLeistungen}${ortZeile}${liste}</div>`));
 }
 
 /** Nach Eingang (direkt oder nach Mailbestätigung): Termin eintragen bzw. Anfrage melden, Mail an den Kunden. */
@@ -710,7 +829,7 @@ function nachEingang(speicher, db, e, z, firma, { push, post, link }) {
   if (post && e.postfach && z.email) void post(db, e.postfach, { an: z.email, ...kundenMail(z.status === 'bestaetigt' ? 'bestaetigt' : 'anfrage', z, firma, link) }).catch(() => {});
 }
 
-async function eigeneBuchung(speicher, req, res, schluessel, url, { push, post, basis, geheim, mindestMs, jetzt, ip }) {
+async function eigeneBuchung(speicher, req, res, schluessel, url, { push, post, basis, geheim, mindestMs, jetzt, ip, ortung }) {
   const g = findeEigene(speicher, schluessel);
   if (!g) return fehlerSeite(res, 404, 'Diese Buchung gibt es nicht (mehr).');
   const { b, e } = g;
@@ -760,7 +879,9 @@ async function eigeneBuchung(speicher, req, res, schluessel, url, { push, post, 
     if (aktion === 'verschieben') {
       const start = String(f.get('start') ?? '');
       if (!leistung || !leistung.aktiv || !START.test(start) || !markePruefen(geheim, f.get('marke'), leistung.id, start, 0)) return zeigen(400, { fehler: 'Bitte die neue Zeit noch einmal wählen.' });
-      const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetzt(), ohne: z });
+      const kundeOrt = leistung.beimKunden !== false ? ortZurAdresse(z.adresse) : null;
+      const fahrtMin = await fahrtMessen(db, ortung, leistung, firma, kundeOrt, jetzt());
+      const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetzt(), ohne: z, kundeOrt, fahrtMin });
       const frei = buchbar(eingabe, start);
       if (!frei.length) return zeigen(409, { fehler: 'Diese Zeit ist inzwischen vergeben. Bitte eine andere wählen.' });
       const person = frei.includes(z.person) ? z.person : personWaehlen(frei, eingabe.belegt, start.slice(0, 10));
@@ -780,7 +901,9 @@ async function eigeneBuchung(speicher, req, res, schluessel, url, { push, post, 
   // Verschieben: freie Zeiten der Leistung (ohne die eigene Buchung), dann Bestätigen per Formular.
   if (url.searchParams.get('verschieben') === '1' && aenderbar && leistung?.aktiv) {
     const jetztWert = jetzt();
-    const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetztWert, ohne: z });
+    const kundeOrt = leistung.beimKunden !== false ? ortZurAdresse(z.adresse) : null;
+    const fahrtMin = await fahrtMessen(db, ortung, leistung, firma, kundeOrt, jetztWert);
+    const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetztWert, ohne: z, kundeOrt, fahrtMin });
     const start = startLang(url.searchParams.get('start'));
     const basisLink = `${esc(schluessel)}?verschieben=1`;
     if (start) {

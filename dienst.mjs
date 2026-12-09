@@ -554,7 +554,7 @@ export function erstelleDienst(
       if (pfad.startsWith('/objekt/') && (await raeume.oeffentlich(speicher, req, res, pfad, url, () => basisVon(req)))) return;
 
       // Online-Terminbuchung: Buchungsseite des Betriebs und eigene Buchung des Kunden — siehe terminbuchung.mjs.
-      if ((pfad.startsWith('/buchen/') || pfad.startsWith('/gebucht/')) && (await buchungOeffentlich(speicher, req, res, pfad, url, { push, post: buchungsPost, basis: basisVon(req), geheim: buchungsGeheim, mindestMs: buchungMindestMs }))) return;
+      if ((pfad.startsWith('/buchen/') || pfad.startsWith('/gebucht/')) && (await buchungOeffentlich(speicher, req, res, pfad, url, { push, post: buchungsPost, basis: basisVon(req), geheim: buchungsGeheim, mindestMs: buchungMindestMs, ortung }))) return;
 
       // Kundenportal: Seite des Kunden — siehe portal.mjs.
       if (pfad.startsWith('/kunde/') && (await portalOeffentlich(speicher, req, res, pfad, url, push, { basis: basisVon(req), zahlung: zahlungsweg }))) return;

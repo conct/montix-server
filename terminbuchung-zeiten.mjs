@@ -157,6 +157,7 @@ export function leistungPruefen(l) {
     rasterMin: zahl(l?.rasterMin, 5, 240, 30),
     zeiten,
     aktiv: l?.aktiv !== false,
+    beimKunden: l?.beimKunden !== false,
   };
 }
 
@@ -168,6 +169,7 @@ export function leistungPruefen(l) {
  *   termine:   [{ start, dauerMin, bis?, mitarbeiter?, buchung? }]   ohne Zuständige → blockiert alle
  *   zeiten:    [{ mitarbeiter, art, beginn, ende?, storniert?, antrag? }]  Urlaub, krank, frei
  *   buchungen: [{ person, start, dauer }]  offene Anfragen und unbestätigte Buchungen
+ * Termine und Buchungen dürfen `_ort` ({lat, lon}) tragen — wo sie stattfinden (für die Fahrzeit).
  */
 export function belegung({ termine = [], zeiten = [], buchungen = [], von, bis }) {
   const belegt = [];
@@ -181,13 +183,13 @@ export function belegung({ termine = [], zeiten = [], buchungen = [], von, bis }
     const leute = Array.isArray(t.mitarbeiter) && t.mitarbeiter.length ? t.mitarbeiter : [null];
     for (let tag = erster > von ? erster : von; tag <= letzter && tag <= bis; tag = plusTage(tag, 1)) {
       const a = minuten(`${tag}T${uhr}`);
-      for (const p of leute) belegt.push({ person: p, von: a, bis: a + dauer });
+      for (const p of leute) belegt.push({ person: p, von: a, bis: a + dauer, ort: t._ort ?? null });
     }
   }
   for (const b of buchungen) {
     if (!b?.start) continue;
     const a = minuten(b.start);
-    belegt.push({ person: b.person ?? null, von: a, bis: a + Math.max(1, Number(b.dauer) || 60) });
+    belegt.push({ person: b.person ?? null, von: a, bis: a + Math.max(1, Number(b.dauer) || 60), ort: b._ort ?? null });
   }
   const abwesend = new Map();
   // Arbeitsvertrag: an Tagen, die laut Vertrag keine Arbeitstage sind (oder vor Vertragsbeginn), ist die
@@ -222,16 +224,48 @@ export function arbeitstagLautVertrag(v, tag) {
   return p.tage.includes(wochentag(tag));
 }
 
+// ——— Fahrzeit zwischen Kunden ———
+
+/** Transporter im Mischverkehr (Stadt und Land), km/h, und Umweg gegenüber der Luftlinie. */
+const FAHRT_KMH = 50;
+const FAHRT_UMWEG = 1.3;
+
+/** Luftlinie in Metern. */
+export function abstandM(a, b) {
+  const r = 6371000;
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLon = (b.lon - a.lon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * r * Math.asin(Math.sqrt(h));
+}
+
+/** Auf volle 5 Minuten aufgerundet. */
+export const fuenfMin = (min) => Math.ceil(Math.max(0, min) / 5) * 5;
+
+/** Geschätzte Fahrzeit in Minuten (Luftlinie × Umweg bei Transporter-Schnitt), auf 5 Minuten aufgerundet. */
+export function fahrtSchaetzen(a, b) {
+  return fuenfMin((abstandM(a, b) * FAHRT_UMWEG) / ((FAHRT_KMH * 1000) / 60));
+}
+
 // ——— Freie Zeiten ———
 
-/** Wer zu diesem Beginn frei ist (Minuten), in der Reihenfolge von `personen`. */
-export function freiUm({ leistung, personen, belegt, abwesend }, startMin) {
+/**
+ * Wer zu diesem Beginn frei ist (Minuten), in der Reihenfolge von `personen`.
+ * `fahrt(ort)` (freiwillig) = Fahrzeit in Minuten zwischen dem Kunden und einem anderen Termin; sie kommt
+ * zum Puffer hinzu. Termine ohne bekannten Ort zählen nur mit dem Puffer.
+ */
+export function freiUm({ leistung, personen, belegt, abwesend, fahrt = null }, startMin) {
   const tag = lokalAus(startMin).slice(0, 10);
   const ende = startMin + leistung.dauerMin;
   const p = leistung.pufferMin ?? 0;
   return personen.filter((person) => {
     if (abwesend?.get(person)?.has(tag)) return false;
-    return !belegt.some((b) => (b.person === null || b.person === person) && b.von < ende + p && b.bis > startMin - p);
+    return !belegt.some((b) => {
+      if (b.person !== null && b.person !== person) return false;
+      const weg = fahrt && b.ort ? fahrt(b.ort) || 0 : 0;
+      return b.von < ende + p + weg && b.bis > startMin - p - weg;
+    });
   });
 }
 
@@ -241,7 +275,7 @@ export function freiUm({ leistung, personen, belegt, abwesend }, startMin) {
  *   ab     erster Tag der Anzeige (Vorgabe: heute), tage = wie viele Tage ab dort
  * → [{ tag, zeiten: [{ start: „JJJJ-MM-TTTHH:MM“, personen: [...] }] }]  nur Tage im Buchungsfenster
  */
-export function freieZeiten({ leistung, personen, belegt = [], abwesend = new Map(), feiertage: frei = new Set(), jetzt, ab, tage = 7 }) {
+export function freieZeiten({ leistung, personen, belegt = [], abwesend = new Map(), feiertage: frei = new Set(), fahrt = null, jetzt, ab, tage = 7 }) {
   const heute = jetzt.slice(0, 10);
   const frueh = minuten(jetzt) + leistung.vorlaufStd * 60;
   const letzter = plusTage(heute, leistung.fensterTage);
@@ -259,7 +293,7 @@ export function freieZeiten({ leistung, personen, belegt = [], abwesend = new Ma
     for (const f of fenster) {
       for (let s = basis + uhrMin(f.von); s + leistung.dauerMin <= basis + uhrMin(f.bis); s += leistung.rasterMin) {
         if (s < frueh) continue;
-        const wer = freiUm({ leistung, personen, belegt, abwesend }, s);
+        const wer = freiUm({ leistung, personen, belegt, abwesend, fahrt }, s);
         if (wer.length) zeiten.push({ start: lokalAus(s), personen: wer });
       }
     }

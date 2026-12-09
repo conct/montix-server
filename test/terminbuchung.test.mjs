@@ -3,8 +3,9 @@ import { after, before, test } from 'node:test';
 
 import { erstelleDienst } from '../dienst.mjs';
 import { oeffneSpeicher } from '../speicher.mjs';
-import { aufraeumen, tabelle } from '../terminbuchung.mjs';
-import { arbeitstagLautVertrag, belegung, buchbar, feiertage, feiertageIm, freieZeiten, jetztLokal, leistungPruefen, minuten, personWaehlen } from '../terminbuchung-zeiten.mjs';
+import { aufraeumen, eingabeFuer, fahrtMessen, firmaVon, tabelle } from '../terminbuchung.mjs';
+import { arbeitstagLautVertrag, belegung, buchbar, fahrtSchaetzen, feiertage, feiertageIm, freieZeiten, freiUm, jetztLokal, leistungPruefen, minuten, personWaehlen, plusTage } from '../terminbuchung-zeiten.mjs';
+import { testAdressen } from './adressen-hilfe.mjs';
 
 // ——— Reine Rechnung ———
 
@@ -146,16 +147,26 @@ test('Buchung als Anfrage: Seite, Formular, Spam-Schutz, Bestätigen, Termin im 
   const link = e.daten.link;
   assert.match(link, /\/buchen\/b[A-Za-z0-9_-]{22}$/);
 
-  // Eine Leistung: gleich die freien Zeiten
-  const zeiten = await seite(pfadVon(link));
+  // Eine Leistung beim Kunden: zuerst die Postleitzahl, dann die freien Zeiten
+  const plzSeite = await seite(pfadVon(link));
+  assert.equal(plzSeite.status, 200);
+  assert.match(plzSeite.html, /Heizung prüfen/);
+  assert.match(plzSeite.html, /name="plz"/);
+  assert.equal(ersteZeit(plzSeite.html), undefined);
+  assert.equal((await seite(`${pfadVon(link)}?leistung=notdienst&plz=123`)).status, 400);
+  const zeiten = await seite(`${pfadVon(link)}?leistung=notdienst&plz=01067`);
   assert.equal(zeiten.status, 200);
-  assert.match(zeiten.html, /Heizung prüfen/);
+  assert.match(zeiten.html, /Für PLZ 01067/);
   const start = ersteZeit(zeiten.html);
   assert.ok(start, 'keine freie Zeit gefunden');
-  const formular = await seite(`${pfadVon(link)}?leistung=notdienst&start=${start}`);
+  const formular = await seite(`${pfadVon(link)}?leistung=notdienst&plz=01067&start=${start}`);
   assert.equal(formular.status, 200);
   assert.match(formular.html, /name="webseite"/);
-  const daten = { leistung: 'notdienst', start: lang(start), marke: marke(formular.html), name: 'Kai Kunde', telefon: '0171 123', adresse: 'Weg 1, Ort', anliegen: 'Heizung kalt', einwilligung: '1' };
+  assert.match(formular.html, /name="plz" value="01067"/);
+  assert.match(formular.html, /Ort \(PLZ 01067\)/);
+  const daten = { leistung: 'notdienst', start: lang(start), marke: marke(formular.html), plz: '01067', name: 'Kai Kunde', telefon: '0171 123', strasse: 'Weg 1', ort: 'Dresden', anliegen: 'Heizung kalt', einwilligung: '1' };
+  // Ohne Adresse geht es beim Kunden nicht
+  assert.match((await seite(pfadVon(link), { ...daten, strasse: '' })).html, /Adresse angeben/);
 
   // Honeypot gefüllt → keine Buchung; ohne Einwilligung → Hinweis
   assert.equal((await seite(pfadVon(link), { ...daten, webseite: 'http://spam' })).status, 400);
@@ -174,7 +185,7 @@ test('Buchung als Anfrage: Seite, Formular, Spam-Schutz, Bestätigen, Termin im 
   assert.equal(mails.length, 0, 'ohne Postfach keine Mail');
 
   // Dieselbe Zeit ist jetzt belegt (Anfrage hält sie frei)
-  const nochmal = await seite(`${pfadVon(link)}?leistung=notdienst&start=${start}`);
+  const nochmal = await seite(`${pfadVon(link)}?leistung=notdienst&plz=01067&start=${start}`);
   assert.equal(nochmal.status, 409);
 
   // App sieht die Anfrage und bestätigt sie → Termin im Abgleich, mit Monteur
@@ -183,6 +194,7 @@ test('Buchung als Anfrage: Seite, Formular, Spam-Schutz, Bestätigen, Termin im 
   assert.equal(b.status, 'anfrage');
   assert.equal(b.person, monteur.mitarbeiter.id);
   assert.equal(stand.daten.einstellung.schluessel, undefined);
+  assert.equal(b.adresse, 'Weg 1, 01067 Dresden');
   const best = await rufe('/buchung/bestaetigen', { token: monteur.token, body: { id: b.id } });
   assert.equal(best.status, 200, JSON.stringify(best.daten));
   const abg = await rufe('/abgleich?seit=0', { token: chef.token });
@@ -199,7 +211,7 @@ test('Buchung als Anfrage: Seite, Formular, Spam-Schutz, Bestätigen, Termin im 
   assert.ok(nach.daten.aenderungen.some((a) => a.id === best.daten.termin && a.geloescht));
   assert.ok(pushes.some((p) => p.title === 'Termin vom Kunden abgesagt'));
   // Zeit ist wieder frei
-  assert.equal((await seite(`${pfadVon(link)}?leistung=notdienst&start=${start}`)).status, 200);
+  assert.equal((await seite(`${pfadVon(link)}?leistung=notdienst&plz=01067&start=${start}`)).status, 200);
 });
 
 test('Direkt gebucht mit Postfach: Bestätigungslink per Mail, dann Termin; verschieben; Aufräumen', async () => {
@@ -209,10 +221,14 @@ test('Direkt gebucht mit Postfach: Bestätigungslink per Mail, dann Termin; vers
   // Ohne eigenes Postfach geht „aus meinem Postfach“ nicht
   assert.equal((await rufe('/buchung/einstellung', { token: chef.token, body: { postfachIch: true } })).status, 400);
   db.prepare('insert into mail_konto values (?, ?, ?)').run(chef.mitarbeiter.id, 'verschlüsselt', new Date().toISOString());
-  const e = await rufe('/buchung/einstellung', { token: chef.token, body: { aktiv: true, modus: 'direkt', postfachIch: true, leistungen: [{ id: 'beratung', name: 'Beratung', dauerMin: 30, vorlaufStd: 0, rasterMin: 30, fensterTage: 7, zeiten: rundUm }] } });
+  const e = await rufe('/buchung/einstellung', { token: chef.token, body: { aktiv: true, modus: 'direkt', postfachIch: true, leistungen: [{ id: 'beratung', name: 'Beratung', dauerMin: 30, vorlaufStd: 0, rasterMin: 30, fensterTage: 7, zeiten: rundUm, beimKunden: false }] } });
   assert.equal(e.status, 200);
   const link = pfadVon(e.daten.link);
-  const start = ersteZeit((await seite(link)).html);
+  // Im Betrieb: keine Postleitzahl, kein Adressfeld
+  const erste = await seite(link);
+  assert.doesNotMatch(erste.html, /name="plz"/);
+  const start = ersteZeit(erste.html);
+  assert.doesNotMatch((await seite(`${link}?leistung=beratung&start=${start}`)).html, /name="strasse"/);
   const formular = await seite(`${link}?leistung=beratung&start=${start}`);
   const ok = await seite(link, { leistung: 'beratung', start: lang(start), marke: marke(formular.html), name: 'Lea Leser', email: 'lea@example.org', einwilligung: '1' });
   assert.equal(ok.status, 303, ok.html);
@@ -294,4 +310,72 @@ test('Erinnerung am Vortag: einmal je Beginn, nicht bei frischer Buchung, nur ü
 test('Ausgeschaltet oder unbekannter Link: keine Seite', async () => {
   assert.equal((await seite('/buchen/bAAAAAAAAAAAAAAAAAAAAAA')).status, 404);
   assert.equal((await seite('/gebucht/gAAAAAAAAAAAAAAAAAAAAAA')).status, 404);
+});
+
+test('Fahrzeit: kommt zum Puffer hinzu, geschätzt aus der Luftlinie', () => {
+  const dresden = { lat: 51.05, lon: 13.74 };
+  const leipzig = { lat: 51.34, lon: 12.37 };
+  const min = fahrtSchaetzen(dresden, leipzig);
+  assert.ok(min >= 140 && min <= 180 && min % 5 === 0, String(min));
+  assert.equal(fahrtSchaetzen(dresden, dresden), 0);
+  const l = leistungPruefen({ name: 'X', dauerMin: 60, pufferMin: 15, rasterMin: 60, zeiten: { 1: [{ von: '08:00', bis: '18:00' }] } });
+  const belegt = [{ person: 'anna', von: minuten('2026-11-30T10:00'), bis: minuten('2026-11-30T11:00'), ort: leipzig }];
+  const ohne = { leistung: l, personen: ['anna'], belegt, abwesend: new Map() };
+  const mit = { ...ohne, fahrt: (o) => fahrtSchaetzen(dresden, o) };
+  // Ohne Fahrzeit: 11:15 geht (Puffer 15), mit Fahrzeit erst nach 11:00 + 15 + Fahrt
+  assert.deepEqual(freiUm(ohne, minuten('2026-11-30T12:00')), ['anna']);
+  assert.deepEqual(freiUm(mit, minuten('2026-11-30T12:00')), []);
+  assert.deepEqual(freiUm(mit, minuten('2026-11-30T11:00') + 15 + min), ['anna']);
+  // Davor genauso: Ende + Puffer + Fahrt bis zum Beginn des anderen Termins
+  assert.deepEqual(freiUm(mit, minuten('2026-11-30T08:00')), []);
+  // Termin ohne Ort: nur der Puffer
+  assert.deepEqual(freiUm({ ...mit, belegt: [{ ...belegt[0], ort: null }] }, minuten('2026-11-30T12:00')), ['anna']);
+});
+
+test('Fahrzeit auf der Buchungsseite: Orte aus Kunde und Adressverzeichnis, openrouteservice vor der Schätzung', async () => {
+  testAdressen([
+    { art: 0, strasse: 'Hauptstraße', nr: '1', plz: '04109', ort: 'Leipzig', lat: 51.34, lon: 12.37 },
+    { art: 0, strasse: 'Altmarkt', nr: '1', plz: '01067', ort: 'Dresden', lat: 51.05, lon: 13.74 },
+  ]);
+  const chef = await geraet('Chef Fahrt', 'verwalter');
+  const monteur = await geraet('Moni Monteurin', 'mitarbeiter');
+  const db = x.speicher.pruefe(chef.token).db;
+  // Eigener Betrieb (x.betrieb ist geteilt): andere Monteure stören nicht, weil die Leistung nur Moni nennt.
+  const e = await rufe('/buchung/einstellung', { token: chef.token, body: { aktiv: true, modus: 'anfrage', leistungen: [{ id: 'service', name: 'Service', dauerMin: 60, pufferMin: 0, vorlaufStd: 0, fensterTage: 14, rasterMin: 60, mitarbeiter: [monteur.mitarbeiter.id], zeiten: rundUm }] } });
+  assert.equal(e.status, 200);
+  const link = pfadVon(e.daten.link);
+  const morgen = plusTage(jetztLokal().slice(0, 10), 1);
+  const jetzt = new Date().toISOString();
+  x.speicher.schreiben(db, 'test', [
+    { sammlung: 'kunden', id: 'k_leipzig', inhalt: { id: 'k_leipzig', party: { name: 'Leipziger', address: { line1: 'Hauptstraße 1', postcode: '04109', city: 'Leipzig', countryCode: 'DE' } } }, geaendert: jetzt },
+    { sammlung: 'termine', id: 't_leipzig', inhalt: { id: 't_leipzig', titel: 'Wartung', kundeId: 'k_leipzig', mitarbeiter: [monteur.mitarbeiter.id], start: `${morgen}T10:00`, dauerMin: 60 }, geaendert: jetzt },
+  ]);
+  const um = (hh) => `${morgen}${hh}00`;
+  const frei = async (plz, hh) => (await seite(`${link}?leistung=service&plz=${plz}&start=${um(hh)}`)).status;
+  // Kunde in Leipzig (gleicher Ort): direkt davor und danach frei
+  assert.equal(await frei('04109', '09'), 200);
+  assert.equal(await frei('04109', '11'), 200);
+  // Kunde in Dresden: rund zweieinhalb Stunden Fahrt nach Leipzig und zurück
+  assert.equal(await frei('01067', '09'), 409);
+  assert.equal(await frei('01067', '11'), 409);
+  assert.equal(await frei('01067', '13'), 409);
+  assert.equal(await frei('01067', '14'), 200);
+  // Ohne Postleitzahl: nur der Puffer
+  assert.equal(await frei('-', '11'), 200);
+
+  // Mit openrouteservice (Schlüssel und Schalter des Betriebs): echte Pkw-Fahrzeit statt Schätzung
+  const leistung = leistungPruefen({ id: 'service', name: 'Service', dauerMin: 60, pufferMin: 0, vorlaufStd: 0, fensterTage: 14, rasterMin: 60, mitarbeiter: [monteur.mitarbeiter.id], zeiten: rundUm });
+  const firma = firmaVon(db);
+  const dresden = { lat: 51.05, lon: 13.74 };
+  const anfragen = [];
+  const ortung = { pkwFahrzeiten: async (_db, von, ziele) => (anfragen.push({ von, ziele }), ziele.map(() => 50 * 60)) };
+  const fahrtMin = await fahrtMessen(db, ortung, leistung, firma, dresden, jetztLokal());
+  assert.equal(anfragen.length, 1);
+  assert.equal(anfragen[0].ziele.length, 1, 'jeder Ort nur einmal');
+  const eingabe = eingabeFuer(db, leistung, firma, { jetzt: jetztLokal(), kundeOrt: dresden, fahrtMin });
+  assert.equal(buchbar(eingabe, `${morgen}T11:00`).length, 0);
+  assert.equal(buchbar(eingabe, `${morgen}T12:00`).length, 1);
+  // Keine Antwort von openrouteservice: Schätzung
+  assert.equal(await fahrtMessen(db, { pkwFahrzeiten: async () => null }, leistung, firma, dresden, jetztLokal()), null);
+  assert.equal(await fahrtMessen(db, null, leistung, firma, dresden, jetztLokal()), null);
 });
