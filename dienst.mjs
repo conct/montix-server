@@ -134,6 +134,14 @@ const darfEinkauf = (m) => m.rolle === 'verwalter' || hatRecht(m, RECHT_EINKAUF)
  * § 16 ArbZG) — die App storniert stattdessen.
  */
 export const RECHT_ZEITEN = 'recht:zeiten';
+/**
+ * Stammdaten löschen (src/features/abgleich/rechte.ts, RECHT_LOESCHEN): Kunden, Artikel, Lagepläne,
+ * Projekte, Prüfgeräte und Wartungsverträge löscht nur, wer das Recht hat. Verwalter immer; wer alle
+ * Bereiche hat, ebenfalls (wie „Lager buchen“). Anlegen und Ändern bleibt frei.
+ */
+export const RECHT_LOESCHEN = 'recht:loeschen';
+const STAMMDATEN = ['kunden', 'artikel', 'plaene', 'projekte', 'inventar', 'wartungen'];
+export const darfLoeschen = (m) => m.rolle === 'verwalter' || m.bereiche === null || m.bereiche === undefined || hatRecht(m, RECHT_LOESCHEN);
 export const darfAlleZeiten = (m) => m.rolle === 'verwalter' || hatRecht(m, RECHT_ZEITEN);
 const eigeneZeit = (a, m) => a.id.startsWith(`${m.id}_`) && (a.geloescht || a.inhalt?.mitarbeiter === m.id);
 /** Monat eines Arbeitsblocks bzw. einer Abwesenheit, in deutscher Zeit (wie die App). */
@@ -312,6 +320,7 @@ export function erlaubte(liste, mitarbeiter, db) {
       const vorher = etikettVorher?.get(a.id);
       return !vorher || JSON.parse(vorher.inhalt)?.art !== 'ausweis';
     }
+    if (a.geloescht && STAMMDATEN.includes(a.sammlung) && !darfLoeschen(mitarbeiter)) return false;
     if (a.sammlung === 'schritte') return a.id.startsWith(`${mitarbeiter.id}_`) && (a.geloescht || a.inhalt.mitarbeiter === mitarbeiter.id);
     if (a.sammlung === 'aktionen') return mitarbeiter.rolle === 'verwalter';
     if (a.sammlung === 'zeiten') return zeitErlaubt(a, mitarbeiter, db);
