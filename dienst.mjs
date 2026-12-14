@@ -26,7 +26,7 @@
 
 import { createServer } from 'node:http';
 
-import { hash, SAMMLUNGEN } from './speicher.mjs';
+import { hash, SAMMLUNGEN, SUPPORT_ID } from './speicher.mjs';
 import { alarmeMelden, AlleinFehler, alleinarbeitWeg, entwarnen } from './alleinarbeit.mjs';
 import { erstelleSendmail } from './post.mjs';
 import { unterwegsWeg, WegFehler, wegSeite } from './unterwegs.mjs';
@@ -694,6 +694,49 @@ export function erstelleDienst(
 
       const vertrag = speicher.vertrag(wer.db);
 
+      // Das Support-Konto (Montix-Support während einer Freigabe) bearbeitet Profile und Firmendaten wie
+      // ein Verwalter, aber es kauft nicht, schließt keinen Vertrag, löscht nichts Ganzes und verlängert
+      // seine eigene Freigabe nicht.
+      if (wer.mitarbeiter.id === SUPPORT_ID && (pfad === '/kauf/pruefen' || pfad === '/vertrag' || pfad === '/konto/loeschen' || pfad.startsWith('/support') || pfad.startsWith('/empfehlung'))) {
+        throw new Fehler(403, 'Nicht mit dem Support-Zugang');
+      }
+
+      // Support-Zugang (nur zentraler Server): Ein Verwalter erlaubt uns für 24 Stunden, im Betrieb
+      // Profile und Firmendaten zu bearbeiten. Wir bekommen eine Mail und erzeugen den Code auf dem
+      // Server (verwalten.mjs support <betrieb>). Das Konto „Montix Support“ steht sichtbar in der
+      // Mitarbeiterliste; der Verwalter beendet den Zugang jederzeit, sonst endet er von selbst.
+      if (pfad === '/support') {
+        if (!vertragPflicht) throw new Fehler(404, 'Unbekannter Weg');
+        if (wer.mitarbeiter.rolle !== 'verwalter' || wer.betrieb.art === 'privat') throw new Fehler(403, 'Nur für Verwalter');
+        if (req.method === 'GET') return antwort(res, 200, { freigabe: speicher.supportStand(wer.betrieb.id) });
+        const { aktion, anliegen } = await koerper(req);
+        if (aktion === 'beenden') {
+          speicher.supportBeenden(wer.betrieb.id);
+          return antwort(res, 200, { freigabe: null });
+        }
+        if (aktion !== 'freigeben') throw new Fehler(400, 'aktion ist freigeben oder beenden');
+        if (anliegen !== undefined && typeof anliegen !== 'string') throw new Fehler(400, 'anliegen ist ein Text');
+        const neu = !speicher.supportStand(wer.betrieb.id);
+        speicher.supportFreigeben(wer.betrieb.id, wer.mitarbeiter.name, anliegen);
+        const f = speicher.supportStand(wer.betrieb.id);
+        if (neu) {
+          void Promise.resolve()
+            .then(() => senden([{ name: 'Montix Support', email: 'mail@feif.space' }], {
+              betreff: `Montix: Support-Zugang freigegeben (${wer.betrieb.name})`,
+              text: [
+                `${wer.mitarbeiter.name} hat für „${wer.betrieb.name}“ den Support-Zugang freigegeben, bis ${f.bis.slice(0, 16).replace('T', ' ')} UTC.`,
+                '',
+                f.anliegen ? `Anliegen:\n${f.anliegen}` : 'Kein Anliegen angegeben.',
+                '',
+                `Code erzeugen: node verwalten.mjs support ${wer.betrieb.id}`,
+                'Dann in der Browser-Fassung (app.montix.feif.space) unter Einstellungen → Abgleich einlösen. Danach dort abmelden.',
+              ].join('\n'),
+            }))
+            .catch((e) => console.error('Support-Mail', e));
+        }
+        return antwort(res, 200, { freigabe: f });
+      }
+
       // Abo aus dem Store prüfen und dem Betrieb gutschreiben. Seit dem Preis je Mitarbeiter
       // (16.11.2026) bucht jeder Mitarbeiter sein Einzel Plus selbst; die Plätze addieren sich.
       if (req.method === 'POST' && pfad === '/kauf/pruefen') {
@@ -757,7 +800,7 @@ export function erstelleDienst(
             return antwort(res, 200, { geloescht: 'konto' });
           }
           if (wer.mitarbeiter.rolle === 'verwalter') {
-            const andere = wer.db.prepare("select count(*) as n from mitarbeiter where rolle = 'verwalter' and aktiv = 1 and id != ?").get(wer.mitarbeiter.id).n;
+            const andere = wer.db.prepare("select count(*) as n from mitarbeiter where rolle = 'verwalter' and aktiv = 1 and id != ? and id != ?").get(wer.mitarbeiter.id, SUPPORT_ID).n;
             if (!andere) throw new Fehler(409, 'Sie sind der einzige Verwalter. Erst einen anderen Verwalter bestimmen oder den ganzen Betrieb löschen.');
           }
           speicher.personLoeschen(wer.db, wer.mitarbeiter.id);
@@ -1122,6 +1165,11 @@ export function erstelleDienst(
       postfach.aufraeumen();
     } catch (e) {
       console.error('Aufräumen Postfach', e);
+    }
+    try {
+      speicher.supportAufraeumen();
+    } catch (e) {
+      console.error('Aufräumen Support', e);
     }
     for (const b of speicher.alleBetriebe()) {
       try {

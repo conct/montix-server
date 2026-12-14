@@ -18,6 +18,9 @@ const ZEICHEN = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 export const hash = (s) => createHash('sha256').update(s).digest('hex');
 
+/** Fest vergebene Kennung des Support-Kontos in jedem Betrieb. */
+export const SUPPORT_ID = 'ma_support';
+
 export function zufallsCode(gruppen = 3, laenge = 4) {
   const b = randomBytes(gruppen * laenge);
   const z = [...b].map((x) => ZEICHEN[x % ZEICHEN.length]).join('');
@@ -66,6 +69,8 @@ export function oeffneSpeicher(ordner) {
       code_hash text primary key, betrieb text not null, mitarbeiter text not null,
       gueltig_bis text not null, benutzt text
     );
+    -- Support-Zugang: Ein Verwalter erlaubt uns (Montix-Support) für kurze Zeit den Zugang zum Betrieb.
+    create table if not exists support (betrieb text primary key, bis text not null, von_name text not null, anliegen text, erstellt text not null);
   `);
   // art: 'betrieb' (Standard) oder 'privat' — Einzelperson, die nur die Alleinarbeit nutzt.
   try {
@@ -210,6 +215,7 @@ export function oeffneSpeicher(ordner) {
         offen.delete(id);
       }
       verzeichnis.prepare('delete from einladungen where betrieb = ?').run(id);
+      verzeichnis.prepare('delete from support where betrieb = ?').run(id);
       verzeichnis.prepare('delete from betriebe where id = ?').run(id);
       if (!memory) for (const endung of ['', '-wal', '-shm']) {
         const f = datei(`betrieb-${id}.db${endung}`);
@@ -350,11 +356,58 @@ export function oeffneSpeicher(ordner) {
     },
 
     /** Mitarbeiter anlegen (oder vorhandenen nehmen) und einen Einladungscode für ein Gerät ausgeben. */
+    /** Laufende Support-Freigabe eines Betriebs ({ bis, vonName, anliegen }) oder null. */
+    supportStand(betriebId, zeit = jetzt()) {
+      const z = verzeichnis.prepare('select * from support where betrieb = ?').get(betriebId);
+      return z && z.bis > zeit ? { bis: z.bis, vonName: z.von_name, anliegen: z.anliegen ?? '' } : null;
+    },
+
+    /** Ein Verwalter gibt den Support-Zugang frei (Vorgabe 24 Stunden; erneutes Freigeben verlängert). */
+    supportFreigeben(betriebId, vonName, anliegen, stunden = 24) {
+      const bis = new Date(Date.now() + stunden * 3600000).toISOString();
+      verzeichnis
+        .prepare('insert into support values (?, ?, ?, ?, ?) on conflict(betrieb) do update set bis = excluded.bis, von_name = excluded.von_name, anliegen = excluded.anliegen')
+        .run(betriebId, bis, String(vonName).slice(0, 80), String(anliegen ?? '').trim().slice(0, 1000) || null, jetzt());
+      // Ein schon eingelöstes Support-Gerät gilt wieder (nur bis zur neuen Frist).
+      const db = betrieb(betriebId);
+      if (db.prepare('select 1 from mitarbeiter where id = ?').get(SUPPORT_ID)) db.prepare('update mitarbeiter set aktiv = 1 where id = ?').run(SUPPORT_ID);
+      return { bis };
+    },
+
+    /** Freigabe beenden: Support-Konto gesperrt, seine Geräte abgemeldet, offene Codes ungültig. */
+    supportBeenden(betriebId) {
+      verzeichnis.prepare('delete from support where betrieb = ?').run(betriebId);
+      verzeichnis.prepare('delete from einladungen where betrieb = ? and mitarbeiter = ?').run(betriebId, SUPPORT_ID);
+      const db = betrieb(betriebId);
+      db.prepare('delete from geraete where mitarbeiter = ?').run(SUPPORT_ID);
+      db.prepare('update mitarbeiter set aktiv = 0 where id = ?').run(SUPPORT_ID);
+    },
+
+    /** Abgelaufene Freigaben aller Betriebe beenden (stündlich). */
+    supportAufraeumen(zeit = jetzt()) {
+      for (const z of verzeichnis.prepare('select betrieb from support where bis <= ?').all(zeit)) this.supportBeenden(z.betrieb);
+    },
+
+    /**
+     * Einladungscode für das Support-Konto (nur während einer Freigabe, gültig bis zu deren Ende).
+     * Das Konto heißt „Montix Support“, ist Verwalter und steht sichtbar in der Mitarbeiterliste.
+     */
+    supportEinladen(betriebId) {
+      const f = this.supportStand(betriebId);
+      if (!f) throw new Error('Keine laufende Freigabe für den Support');
+      const db = betrieb(betriebId);
+      if (db.prepare('select 1 from mitarbeiter where id = ?').get(SUPPORT_ID)) db.prepare("update mitarbeiter set name = 'Montix Support', rolle = 'verwalter', bereiche = null, aktiv = 1 where id = ?").run(SUPPORT_ID);
+      else db.prepare("insert into mitarbeiter (id, name, rolle, erstellt) values (?, 'Montix Support', 'verwalter', ?)").run(SUPPORT_ID, jetzt());
+      const code = zufallsCode();
+      verzeichnis.prepare('insert into einladungen values (?, ?, ?, ?, null)').run(hash(code), betriebId, SUPPORT_ID, f.bis);
+      return { code, gueltigBis: f.bis, anliegen: f.anliegen, vonName: f.vonName };
+    },
+
     einladen(betriebId, name, rolle = 'mitarbeiter', tage = 7) {
       if (!this.betriebName(betriebId)) throw new Error('Unbekannter Betrieb');
       if (!['verwalter', 'mitarbeiter', 'fremdfahrer', 'partner'].includes(rolle)) throw new Error('Rolle ist verwalter, mitarbeiter, fremdfahrer oder partner');
       const db = betrieb(betriebId);
-      let m = db.prepare('select id from mitarbeiter where name = ?').get(name);
+      let m = db.prepare('select id from mitarbeiter where name = ? and id != ?').get(name, SUPPORT_ID);
       if (!m) {
         m = { id: `ma_${randomBytes(5).toString('hex')}` };
         db.prepare('insert into mitarbeiter (id, name, rolle, erstellt) values (?, ?, ?, ?)').run(m.id, name, rolle, jetzt());
@@ -396,6 +449,10 @@ export function oeffneSpeicher(ordner) {
       if (!g) return null;
       const m = db.prepare('select * from mitarbeiter where id = ? and aktiv = 1').get(g.mitarbeiter);
       if (!m) return null;
+      if (m.id === SUPPORT_ID && !this.supportStand(betriebId)) {
+        this.supportBeenden(betriebId);
+        return null;
+      }
       db.prepare('update geraete set zuletzt = ? where token_hash = ?').run(jetzt(), g.token_hash);
       return { db, betrieb: { id: betriebId, name: this.betriebName(betriebId), art: this.betriebArt(betriebId) }, mitarbeiter: { id: m.id, name: m.name, rolle: m.rolle, ...(m.fuer ? { fuer: m.fuer } : {}) }, roh: m };
     },

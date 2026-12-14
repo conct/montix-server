@@ -11,6 +11,8 @@
 //   node verwalten.mjs adressen                                   → Adressdatei (Adresssuche, Orte der Tour-Stopps) holen oder aktualisieren
 //   node verwalten.mjs hilfe                                      → offene Hilfe-Lücken als JSON (hilfe.mjs)
 //   node verwalten.mjs hilfe-erledigt <schluessel> …              → Lücken abhaken, sobald ein eigener Text ausgeliefert ist
+//   node verwalten.mjs support <betrieb>                          → Code für den Support-Zugang (nur mit Freigabe des Verwalters, gilt bis zu deren Ende)
+//   node verwalten.mjs support-ende <betrieb>                     → Support-Zugang sofort beenden
 //   node verwalten.mjs empfehlungen                               → Empfehlungen mit Status (fällige Prämien oben)
 //   node verwalten.mjs empfehlung-ausgezahlt <nr>                 → Prämie überwiesen, abhaken
 //   node verwalten.mjs empfehlung-rechnung <code> "<Kunde>"       → Kauf auf Rechnung über eine Empfehlung eintragen
@@ -111,6 +113,24 @@ if (befehl?.startsWith('empfehlung') && !empfehlungen) {
   }
   speicher.betriebLoeschen(rest[0]);
   console.log(`Gelöscht: ${name} (${rest[0]}). Sicherungen werden spätestens nach 30 Tagen überschrieben.`);
+} else if (befehl === 'support' && rest[0]) {
+  const name = speicher.betriebName(rest[0]);
+  if (!name) {
+    console.log(`Kein Betrieb mit der Kennung ${rest[0]}.`);
+    process.exit(1);
+  }
+  try {
+    const e = speicher.supportEinladen(rest[0]);
+    console.log(`Support-Zugang für ${name}, freigegeben von ${e.vonName}, bis ${e.gueltigBis.slice(0, 16).replace('T', ' ')} UTC.
+${e.anliegen ? `Anliegen: ${e.anliegen}\n` : ''}Code: ${e.code}
+In der Browser-Fassung unter Einstellungen → Abgleich einlösen. Das Konto heißt „Montix Support“ (Verwalter) und endet mit der Freigabe.`);
+  } catch (e) {
+    console.log(`${name}: ${e.message}. Der Verwalter gibt ihn in Montix unter Einstellungen → Abgleich → Support-Zugang frei.`);
+    process.exit(1);
+  }
+} else if (befehl === 'support-ende' && rest[0]) {
+  speicher.supportBeenden(rest[0]);
+  console.log('Support-Zugang beendet, Support-Geräte abgemeldet.');
 } else if (befehl === 'einladung' && rest[0] && rest[1]) {
   const e = speicher.einladen(rest[0], rest[1], rest[2] ?? 'mitarbeiter');
   console.log(`Einladungscode für ${rest[1]}: ${e.code}\nGültig bis ${e.gueltigBis.slice(0, 10)}, einmal einlösbar (App → Einstellungen → Abgleich).
