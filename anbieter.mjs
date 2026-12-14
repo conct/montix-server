@@ -1,5 +1,5 @@
-// Teile, die nur auf dem zentralen Montix-Server laufen: Store-Abos (abo.mjs) sowie Postfach,
-// Lizenzausstellung und Testbetriebe (postfach.mjs). Im öffentlichen Paket für den eigenen Server
+// Teile, die nur auf dem zentralen Montix-Server laufen: Store-Abos (abo.mjs), Postfach,
+// Lizenzausstellung und Testbetriebe (postfach.mjs) sowie Empfehlungen (empfehlung.mjs). Im öffentlichen Paket für den eigenen Server
 // fehlen beide Dateien; dann gelten die leeren Fassungen hier, und alles andere läuft unverändert.
 
 async function laden(datei) {
@@ -14,6 +14,7 @@ async function laden(datei) {
 
 const abo = await laden('./abo.mjs');
 const postfach = await laden('./postfach.mjs');
+const empfehlung = await laden('./empfehlung.mjs');
 
 /** true auf dem zentralen Server (mit Abo und Postfach), false im öffentlichen Paket. */
 export const ZENTRAL = !!(abo && postfach);
@@ -46,6 +47,10 @@ export const erstelleAbos =
       throw new NurZentral();
     },
   }));
+
+/** Weiterempfehlen (empfehlung.mjs); auf einem eigenen Server gibt es das nicht. */
+export const erstelleEmpfehlungen = empfehlung?.erstelleEmpfehlungen ?? null;
+export const inhaberVon = empfehlung?.inhaberVon ?? null;
 
 export const erstellePostfach =
   postfach?.erstellePostfach ??

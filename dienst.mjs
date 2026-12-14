@@ -54,7 +54,7 @@ import { lueckeMelden } from './hilfe.mjs';
 import { GERAETE_SEITE, geraeteDb, melden as geraetMelden, liste as geraeteListe } from './geraete.mjs';
 import { erstellePartner, PartnerFehler } from './partner.mjs';
 // Abo und Postfach nur auf dem zentralen Server; im öffentlichen Paket leere Fassungen — siehe anbieter.mjs.
-import { betriebUuid, erstelleAbos, erstellePostfach, KaufFehler } from './anbieter.mjs';
+import { betriebUuid, erstelleAbos, erstelleEmpfehlungen, erstellePostfach, inhaberVon, KaufFehler } from './anbieter.mjs';
 import { aufraeumen as buchungenAufraeumen, BuchungFehler, buchungenErinnern, buchungOeffentlich, buchungWeg, erstelleBuchungsPost } from './terminbuchung.mjs';
 import { erstelleGeheim } from './geheim.mjs';
 import { aufraeumen as termineAufraeumen, erinnerungenVerschicken, TerminFehler, terminOeffentlich, terminWeg } from './terminmitteilung.mjs';
@@ -416,6 +416,8 @@ export function erstelleDienst(
   const buchungsPost = buchungPost ?? erstelleBuchungsPost({ ordner: speicher.speicherOrt ?? ordner, helfer: mailHelfer });
   const buchungsGeheim = erstelleGeheim(speicher.speicherOrt ?? ordner, 'buchung-schluessel.bin');
   const abos = erstelleAbos({ ordner: speicher.speicherOrt ?? ordner, umgebung: aboUmgebung, holen: aboHolen });
+  // Weiterempfehlen (nur zentral): Codes, Käufe Geworbener, fällige Prämien (empfehlung.mjs).
+  const empfehlungen = erstelleEmpfehlungen && vertragPflicht ? erstelleEmpfehlungen({ ordner: speicher.speicherOrt ?? ordner, abos, senden, umgebung: aboUmgebung }) : null;
   const postfach = erstellePostfach({ ordner: speicher.speicherOrt ?? ordner, senden, basis: () => letzteBasis, speicher, abos, umgebung: postfachUmgebung });
   /** Stand eines Betriebs: laufendes Store-Abo vor Testbetrieb, sonst das letzte Abo. */
   const betriebStand = (id) => {
@@ -642,7 +644,9 @@ export function erstelleDienst(
       // Meldungen der Stores über Abos (Verlängerung, Kündigung, Erstattung) — siehe abo.mjs.
       if (req.method === 'POST' && pfad === '/kauf/apple-meldung') {
         try {
-          return antwort(res, 200, abos.appleMeldung(await koerper(req)));
+          const k = await koerper(req);
+          empfehlungen?.appleMeldung(k);
+          return antwort(res, 200, abos.appleMeldung(k));
         } catch (e) {
           throw new Fehler(e.status ?? 400, e.message);
         }
@@ -651,10 +655,37 @@ export function erstelleDienst(
         const geheim = aboUmgebung.MONTIX_PLAY_MELDUNG;
         if (!geheim || url.searchParams.get('schluessel') !== geheim) throw new Fehler(401, 'Nicht berechtigt');
         try {
-          return antwort(res, 200, await abos.playMeldung(await koerper(req)));
+          const k = await koerper(req);
+          empfehlungen?.playMeldung(k);
+          return antwort(res, 200, await abos.playMeldung(k));
         } catch (e) {
           throw new Fehler(e.status ?? 400, e.message);
         }
+      }
+
+      // Weiterempfehlen: ohne Anmeldung (Einzelgerät mit eigener Kennung), mit Anmeldung gilt der Betrieb.
+      if (req.method === 'POST' && pfad.startsWith('/empfehlung/')) {
+        if (!empfehlungen) throw new Fehler(404, 'Unbekannter Weg');
+        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const schluessel = `e|${new Date().toISOString().slice(0, 10)}|${wo}`;
+        const n = adressZaehler.get(schluessel) ?? 0;
+        if (n >= 200) throw new Fehler(429, 'Heute schon viele Anfragen von hier.');
+        adressZaehler.set(schluessel, n + 1);
+        const t = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+        const angemeldet = t ? speicher.pruefe(t) : null;
+        const k = await koerper(req);
+        try {
+          const betrieb = angemeldet && angemeldet.betrieb.art !== 'privat' && angemeldet.mitarbeiter.rolle !== 'empfaenger' ? angemeldet.betrieb.id : null;
+          const inhaber = inhaberVon({ betrieb, geraet: k.geraet });
+          // Die Adresse für die Prämie eines Betriebs setzt nur der Verwalter.
+          const email = betrieb && angemeldet.mitarbeiter.rolle !== 'verwalter' ? undefined : k.email;
+          if (pfad === '/empfehlung/mein') return antwort(res, 200, { ...empfehlungen.mein(inhaber, { email, name: betrieb ? angemeldet.betrieb.name : undefined }), betrieb: !!betrieb, verwalter: !betrieb || angemeldet.mitarbeiter.rolle === 'verwalter' });
+          if (pfad === '/empfehlung/einloesen') return antwort(res, 200, empfehlungen.einloesen(inhaber, k.code));
+          if (pfad === '/empfehlung/kauf') return antwort(res, 200, await empfehlungen.kauf(inhaber, { store: k.store, produkt: k.produkt, token: k.token, jws: k.jws }));
+        } catch (e) {
+          throw new Fehler(e.status ?? 400, e.message);
+        }
+        throw new Fehler(404, 'Unbekannter Weg');
       }
 
       const token = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
@@ -1119,6 +1150,7 @@ export function erstelleDienst(
       if (++minuten % 60 === 0) {
         aufraeumen();
         void abos.auffrischen();
+        void empfehlungen?.pruefen();
         // Kurse vorab holen, damit /kurse nicht warten muss (BMF höchstens einmal am Tag, EZB zweimal).
         void bmf.auffrischen();
         void kurse.auffrischen();

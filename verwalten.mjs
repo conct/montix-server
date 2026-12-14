@@ -11,8 +11,12 @@
 //   node verwalten.mjs adressen                                   → Adressdatei (Adresssuche, Orte der Tour-Stopps) holen oder aktualisieren
 //   node verwalten.mjs hilfe                                      → offene Hilfe-Lücken als JSON (hilfe.mjs)
 //   node verwalten.mjs hilfe-erledigt <schluessel> …              → Lücken abhaken, sobald ein eigener Text ausgeliefert ist
+//   node verwalten.mjs empfehlungen                               → Empfehlungen mit Status (fällige Prämien oben)
+//   node verwalten.mjs empfehlung-ausgezahlt <nr>                 → Prämie überwiesen, abhaken
+//   node verwalten.mjs empfehlung-rechnung <code> "<Kunde>"       → Kauf auf Rechnung über eine Empfehlung eintragen
 //
 // Daten wie beim Dienst über MONTIX_DATEN (Vorgabe ./daten).
+import { erstelleEmpfehlungen } from './anbieter.mjs';
 import { adressDatei, adressenHolen, ADRESSEN_QUELLE } from './adressen.mjs';
 import { karteHolen, KARTE_QUELLE, kartenDatei } from './karte.mjs';
 import { MODULE, modulAnzahl, modulSetzen } from './module.mjs';
@@ -27,7 +31,37 @@ const [befehl, ...rest] = process.argv.slice(2);
 
 const ordner = speicher.speicherOrt ?? process.env.MONTIX_DATEN ?? './daten';
 
-if (befehl === 'hilfe') {
+const empfehlungen = erstelleEmpfehlungen?.({ ordner });
+
+if (befehl?.startsWith('empfehlung') && !empfehlungen) {
+  console.log('Empfehlungen gibt es nur auf dem zentralen Montix-Server.');
+  process.exit(1);
+} else if (befehl === 'empfehlungen') {
+  const reihe = { faellig: 0, gekauft: 1, eingeloest: 2, ausgezahlt: 3, verfallen: 4 };
+  const alle = empfehlungen.liste().sort((a, b) => (reihe[a.status] ?? 9) - (reihe[b.status] ?? 9) || b.nr - a.nr);
+  if (!alle.length) console.log('Noch keine Empfehlungen.');
+  for (const e of alle) {
+    const wer = [e.empfehler, e.email, e.inhaber?.startsWith('b:') ? `Betrieb ${e.inhaber.slice(2)}` : 'Einzelgerät'].filter(Boolean).join(' · ');
+    const kauf = e.gekauft ? `${e.produkt} (${e.store}) am ${e.gekauft.slice(0, 10)}, fällig ab ${e.faellig.slice(0, 10)}` : `eingelöst am ${e.eingeloest.slice(0, 10)}, noch kein Kauf`;
+    console.log(`Nr. ${e.nr}  ${e.status.toUpperCase()}${e.betrag ? `  ${e.betrag} €` : ''}\n  Code ${e.code}: ${wer}\n  ${kauf}${e.notiz ? `\n  ${e.notiz}` : ''}${e.ausgezahlt ? `\n  ausgezahlt am ${e.ausgezahlt.slice(0, 10)}` : ''}`);
+  }
+} else if (befehl === 'empfehlung-ausgezahlt' && rest[0]) {
+  try {
+    empfehlungen.ausgezahlt(rest[0]);
+    console.log(`Empfehlung Nr. ${rest[0]} als ausgezahlt vermerkt.`);
+  } catch (e) {
+    console.log(e.message);
+    process.exit(1);
+  }
+} else if (befehl === 'empfehlung-rechnung' && rest[0]) {
+  try {
+    const nr = empfehlungen.rechnung(rest[0], rest[1]);
+    console.log(`Eingetragen als Nr. ${nr}. Die Prämie wird nach der Frist fällig (Mail an den Support).`);
+  } catch (e) {
+    console.log(e.message);
+    process.exit(1);
+  }
+} else if (befehl === 'hilfe') {
   const offen = lueckenListe(geraeteDb(ordner)).filter((l) => !l.erledigt);
   console.log(JSON.stringify(offen.map(({ schluessel, id, titel, pfad, sprache, plattform, anzahl, erst, zuletzt }) => ({ schluessel, id, titel, pfad, sprache, plattform, anzahl, erst, zuletzt })), null, 1));
 } else if (befehl === 'hilfe-erledigt' && rest.length) {
@@ -99,6 +133,6 @@ Das Gerät bleibt danach dauerhaft angemeldet, bis es abgemeldet oder die Person
   const n = modulAnzahl(b.db, rest[1]);
   console.log(`${MODULE[rest[1]]} für ${b.name}: ${n ? `${n} gebucht` : 'nicht gebucht'}.`);
 } else {
-  console.log('Aufruf: node verwalten.mjs betrieb "<Name>" | betrieb-loeschen <betrieb> [--ja] | einladung <betrieb> "<Name>" [verwalter|mitarbeiter] | serverpaket <betrieb> an|aus | modul <betrieb> kasse|mehrplatz <anzahl> | modul <betrieb> enterprise 0|1|12 | nutzung <betrieb> [JJJJ-MM] | karte | adressen | hilfe | hilfe-erledigt <schluessel> …');
+  console.log('Aufruf: node verwalten.mjs betrieb "<Name>" | betrieb-loeschen <betrieb> [--ja] | einladung <betrieb> "<Name>" [verwalter|mitarbeiter] | serverpaket <betrieb> an|aus | modul <betrieb> kasse|mehrplatz <anzahl> | modul <betrieb> enterprise 0|1|12 | nutzung <betrieb> [JJJJ-MM] | karte | adressen | hilfe | hilfe-erledigt <schluessel> … | empfehlungen | empfehlung-ausgezahlt <nr> | empfehlung-rechnung <code> "<Kunde>"');
   process.exit(1);
 }
