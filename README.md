@@ -109,8 +109,9 @@ Sonst nichts: keine Statistik, keine Meldung an uns.
 ## Adressen
 
 Adressvorschläge beim Tippen und die Orte der Tour-Stopps sucht der Server in einer eigenen
-Adressdatei (Adressen, Straßen und Orte aus OpenStreetMap, vorerst Deutschland). Kein fremder Dienst sieht dabei eine Anschrift. Die Datei
-ist mehrere GB groß und liegt deshalb nicht im Repository; holen Sie sie vom Montix-Server:
+Adressdatei (Adressen, Straßen und Orte aus OpenStreetMap für Deutschland, Österreich, die Schweiz,
+Belgien, die Niederlande, Polen und Tschechien). Kein fremder Dienst sieht dabei eine Anschrift. Die Datei
+ist rund 8 GB groß und liegt deshalb nicht im Repository; holen Sie sie vom Montix-Server:
 
 ```
 MONTIX_DATEN=./daten node verwalten.mjs adressen
@@ -123,7 +124,8 @@ der Start des Servers weist darauf hin.
 
 Die Karten (Live-Lage der Disposition, Seite für den Empfänger) liefert der Server selbst aus:
 Leaflet und protomaps-leaflet liegen in `karte/`. Für die Kartenbilder gehört eine Datei
-`karte/karte.pmtiles` dazu, mehrere GB groß und deshalb nicht im Repository. Am einfachsten holen
+`karte/karte.pmtiles` dazu (dieselben sieben Länder wie die Adressen, rund 13 GB) und deshalb nicht im
+Repository. Am einfachsten holen
 Sie sie fertig vom Montix-Server:
 
 ```

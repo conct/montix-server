@@ -12,9 +12,9 @@
 //
 // Selbst erzeugen geht mit dem Programm pmtiles:
 //
-//   pmtiles extract https://build.protomaps.com/<JJJJMMTT>.pmtiles karte.pmtiles --bbox=5.86,47.27,15.04,55.06 --maxzoom=15
+//   pmtiles extract https://build.protomaps.com/<JJJJMMTT>.pmtiles karte.pmtiles --region=karte/sieben-laender.geojson --maxzoom=15
 //
-// (Ausschnitt Deutschland; für Europa eine größere bbox.) Fehlt die Datei — etwa auf einem eigenen
+// (Sieben Länder wie die Adresssuche, etwa 13 GB; nur Deutschland: --bbox=5.86,47.27,15.04,55.06.) Fehlt die Datei — etwa auf einem eigenen
 // Server eines Betriebs —, meldet /karte/info `kacheln: false`, und die Seiten nehmen die Kacheln
 // von OpenStreetMap (steht so in der Datenschutzerklärung).
 
