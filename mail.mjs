@@ -103,7 +103,7 @@ const port = (v, erlaubt, was) => {
 const text = (v, max = 200) => String(v ?? '').trim().slice(0, max);
 const ADRESSE = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 
-export function erstelleMail({ ordner, helfer = pythonHelfer }) {
+export function erstelleMail({ ordner, helfer = pythonHelfer, netzPruefen = async () => {} }) {
   const geheim = erstelleGeheim(ordner, 'mail-schluessel.bin');
 
   const kontoLesen = (db, id) => {
@@ -219,6 +219,15 @@ export function erstelleMail({ ordner, helfer = pythonHelfer }) {
         passwort: typeof b.passwort === 'string' && b.passwort ? b.passwort.slice(0, 500) : alt?.passwort,
       };
       if (!neu.passwort) throw new MailFehler(400, 'Bitte das Passwort des Postfachs angeben.');
+      // Nur Mailserver im Internet — nichts im Netz unseres Servers (SSRF).
+      for (const [h, was] of [[neu.imapHost, 'Posteingang'], [neu.smtpHost, 'Postausgang']]) {
+        try {
+          await netzPruefen(h);
+        } catch (e) {
+          console.warn(`Mailserver abgelehnt (nicht im Internet): ${h} von Mitarbeiter ${ich}`);
+          throw new MailFehler(400, `${was}: ${e.message}`);
+        }
+      }
       const { ordner: liste } = await rufen(neu, { aktion: 'pruefen' });
       tabelle(db);
       db.prepare('insert into mail_konto (mitarbeiter, daten, geaendert) values (?, ?, ?) on conflict(mitarbeiter) do update set daten = excluded.daten, geaendert = excluded.geaendert').run(

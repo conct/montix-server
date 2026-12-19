@@ -64,7 +64,7 @@ function kopie(fernTour, lokalId, vorher, herkunft) {
   return neu;
 }
 
-export function erstellePartner({ speicher, holen = fetch }) {
+export function erstellePartner({ speicher, holen = fetch, netzPruefen = async () => {} }) {
   async function weg(methode, pfad, wer, koerper) {
     if (pfad !== '/touren/uebernehmen' && pfad !== '/touren/weiterleitung/ende') return undefined;
     if (methode !== 'POST') return undefined;
@@ -83,6 +83,15 @@ export function erstellePartner({ speicher, holen = fetch }) {
     const token = String(k.token ?? '');
     const fernTour = k.tour;
     if (!/^https?:\/\//.test(adresse) || !token || !fernTour?.id || !Array.isArray(fernTour.stopps)) throw new PartnerFehler(400, 'Angaben fehlen');
+    // Nur Server im Internet — nichts im Netz unseres Servers (SSRF).
+    let fernHost;
+    try {
+      fernHost = new URL(adresse).hostname;
+      await netzPruefen(fernHost);
+    } catch (e) {
+      console.warn(`Partner-Server abgelehnt (nicht im Internet): ${fernHost ?? adresse.slice(0, 100)} von Mitarbeiter ${wer.mitarbeiter.id}`);
+      throw new PartnerFehler(400, `Server der Spedition: ${e.message}`);
+    }
     // Zugang prüfen: Das Konto bei der Spedition muss diese Tour sehen dürfen.
     const fernIch = await fern(holen, adresse, token, '/ich');
     if (fernIch?.mitarbeiter?.rolle !== 'partner') throw new PartnerFehler(403, 'Die Verbindung ist kein Partnerzugang der Spedition.');

@@ -57,6 +57,7 @@ import { erstellePartner, PartnerFehler } from './partner.mjs';
 import { betriebUuid, erstelleAbos, erstelleEmpfehlungen, erstellePostfach, inhaberVon, KaufFehler } from './anbieter.mjs';
 import { aufraeumen as buchungenAufraeumen, BuchungFehler, buchungenErinnern, buchungOeffentlich, buchungWeg, erstelleBuchungsPost } from './terminbuchung.mjs';
 import { erstelleGeheim } from './geheim.mjs';
+import { angriffsmuster, herkunft, kannPostEmpfangen, netz, oeffentlich } from './herkunft.mjs';
 import { aufraeumen as termineAufraeumen, erinnerungenVerschicken, TerminFehler, terminOeffentlich, terminWeg } from './terminmitteilung.mjs';
 
 export const VERSION = 1;
@@ -373,6 +374,12 @@ export function erstelleDienst(
     zeitgeber = true,
     // Privatkonten (Alleinarbeit ohne Betrieb): Obergrenze je Adresse und Tag.
     privatJeTag = Number(process.env.MONTIX_PRIVAT_JE_TAG ?? 5),
+    // Neue Konten insgesamt je Stunde (Privatkonten und Testbetriebe) — Bremse gegen verteilte Massenanlage.
+    kontenJeStunde = Number(process.env.MONTIX_KONTEN_JE_STUNDE ?? 30),
+    // E-Mail beim Testbetrieb: Domain muss Post empfangen können (MX); in Tests ein Fänger.
+    postPruefen = kannPostEmpfangen,
+    // Mailserver und Server der Spedition müssen im Internet stehen (gegen SSRF); in Tests ein Fänger.
+    netzPruefen = oeffentlich,
     // Abruf beim Geodienst für Adressvorschläge; in Tests ein Fänger.
     adresseHolen = fetch,
     // Postfach-Verwaltung (MONTIX_POSTFACH_*); in Tests eigene Werte.
@@ -411,7 +418,7 @@ export function erstelleDienst(
     letzteBasis = process.env.MONTIX_OEFFENTLICH ?? `${req.headers['x-forwarded-proto'] ?? 'http'}://${req.headers['x-forwarded-host'] ?? req.headers.host}${pfadPraefix(req)}`;
     return letzteBasis;
   };
-  const mailWeg = erstelleMail({ ordner: speicher.speicherOrt ?? ordner, helfer: mailHelfer });
+  const mailWeg = erstelleMail({ ordner: speicher.speicherOrt ?? ordner, helfer: mailHelfer, netzPruefen });
   // Nach erstelleMail: liest denselben Schlüssel (mail-schluessel.bin) für die Postfächer des Betriebs.
   const buchungsPost = buchungPost ?? erstelleBuchungsPost({ ordner: speicher.speicherOrt ?? ordner, helfer: mailHelfer });
   const buchungsGeheim = erstelleGeheim(speicher.speicherOrt ?? ordner, 'buchung-schluessel.bin');
@@ -453,17 +460,35 @@ export function erstelleDienst(
   const privatZaehler = new Map();
   const fehlerZaehler = new Map();
   const testZaehler = new Map();
+  // Alle neuen Konten der laufenden Stunde (Privat und Testbetrieb zusammen).
+  let kontenStunde = { stunde: '', n: 0 };
+  const kontoBremse = () => {
+    const stunde = new Date().toISOString().slice(0, 13);
+    if (kontenStunde.stunde !== stunde) kontenStunde = { stunde, n: 0 };
+    if (kontenStunde.n >= kontenJeStunde) {
+      console.warn(`Kontenbremse: schon ${kontenStunde.n} neue Konten in dieser Stunde`);
+      throw new Fehler(429, 'Gerade werden sehr viele Konten angelegt. Bitte in einer Stunde noch einmal versuchen.');
+    }
+    kontenStunde.n += 1;
+  };
   const adressZaehler = new Map();
   const adresseSuchen = erstelleAdresssuche();
   // Touren: Orte der Stopps (eigene Adressdatei) und Fahrzeiten (openrouteservice, wenn MONTIX_ORS_KEY gesetzt).
   const ortung = erstelleOrtung({ holen: adresseHolen, ordner: speicher.speicherOrt ?? ordner });
-  const partner = erstellePartner({ speicher, holen: fernHolen });
+  const partner = erstellePartner({ speicher, holen: fernHolen, netzPruefen });
   const turn = erstelleTurn({ umgebung: turnUmgebung, holen: turnHolen });
   // Anrufe: dieselbe AVV-Regel wie /kollegen (Privatkonten kommen gar nicht so weit, rtc.mjs).
   const rtc = erstelleRtc({ speicher, push, vertragOk: (wer) => !vertragPflicht || speicher.vertrag(wer.db)?.fassung === VERTRAG_FASSUNG, ...rtcFristen });
   const server = createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') return antwort(res, 204);
+      // Bekannte Angriffsmuster in Pfad oder Query (Pfadsprung, jndi, Skript, SQL, Rückrufdienste): Montix schickt so
+      // etwas nie. Die Zeile im Protokoll liest die Angriffswache der Zentrale.
+      const muster = angriffsmuster(req.url);
+      if (muster) {
+        console.warn(`Angriffsmuster abgelehnt: ${muster} von ${herkunft(req)} ${req.method} ${String(req.url).slice(0, 200)}`);
+        return antwort(res, 400, { fehler: 'Anfrage abgelehnt' });
+      }
       const url = new URL(req.url ?? '/', 'http://x');
       // Hinter einem Reverse-Proxy mit Präfix (z. B. /montix) dasselbe Ziel.
       const pfad = url.pathname.replace(/^\/montix(?=\/)/, '');
@@ -488,6 +513,7 @@ export function erstelleDienst(
 
       if (req.method === 'POST' && pfad === '/anmelden') {
         const { code, geraet } = await koerper(req);
+        if (typeof code !== 'string' || (geraet !== undefined && geraet !== null && typeof geraet !== 'string')) throw new Fehler(400, 'code und geraet sind Texte');
         const ok = speicher.anmelden(code, geraet);
         if (!ok) throw new Fehler(403, 'Einladungscode unbekannt, abgelaufen oder schon benutzt');
         return antwort(res, 200, ok);
@@ -507,7 +533,7 @@ export function erstelleDienst(
 
       // Geräte, die mit Montix funktionieren (Testdruck-Rückmeldungen) — siehe geraete.mjs.
       if (req.method === 'POST' && pfad === '/geraete/meldung') {
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `g|${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = adressZaehler.get(schluessel) ?? 0;
         if (n >= 50) throw new Fehler(429, 'Heute schon viele Meldungen von hier.');
@@ -517,7 +543,7 @@ export function erstelleDienst(
       }
       // Hilfe ohne eigenen Text, gemeldet aus dem Hilfemodus der App — siehe hilfe.mjs.
       if (req.method === 'POST' && pfad === '/hilfe/luecke') {
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `h|${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = adressZaehler.get(schluessel) ?? 0;
         if (n >= 100) throw new Fehler(429, 'Heute schon viele Meldungen von hier.');
@@ -574,7 +600,7 @@ export function erstelleDienst(
       // Adressvorschläge beim Tippen (auch ohne Anmeldung, auch Einzelplatz) — siehe adresse.mjs.
       if (req.method === 'GET' && pfad === '/adresse/info') return antwort(res, 200, adresseInfo());
       if (req.method === 'GET' && pfad === '/adresse') {
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = adressZaehler.get(schluessel) ?? 0;
         if (n >= 2000) throw new Fehler(429, 'Heute gab es von hier schon sehr viele Adressvorschläge.');
@@ -589,7 +615,7 @@ export function erstelleDienst(
 
       // Fehler melden aus der App (auch ohne Anmeldung) — siehe fehler.mjs.
       if (req.method === 'POST' && pfad === '/fehler') {
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = fehlerZaehler.get(schluessel) ?? 0;
         if (n >= 20) throw new Fehler(429, 'Heute kamen von hier schon viele Meldungen. Bitte morgen noch einmal oder per E-Mail an mail@feif.space.');
@@ -606,14 +632,16 @@ export function erstelleDienst(
 
       // Privatkonto nur für die Alleinarbeit (Einzelplatz): sofort angemeldet, ohne Einladung.
       if (req.method === 'POST' && pfad === '/privat') {
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = privatZaehler.get(schluessel) ?? 0;
         if (n >= privatJeTag) throw new Fehler(429, 'Heute wurden von hier schon genug Konten angelegt. Bitte morgen noch einmal.');
         if (privatZaehler.size > 10000) privatZaehler.clear();
-        privatZaehler.set(schluessel, n + 1);
         const { name, geraet } = await koerper(req);
         if (typeof name !== 'string' || !name.trim() || name.length > 80) throw new Fehler(400, 'Bitte einen Namen angeben');
+        if (geraet !== undefined && geraet !== null && typeof geraet !== 'string') throw new Fehler(400, 'geraet ist ein Text');
+        kontoBremse();
+        privatZaehler.set(schluessel, n + 1);
         return antwort(res, 200, speicher.privatAnlegen(name.trim(), geraet));
       }
 
@@ -621,7 +649,7 @@ export function erstelleDienst(
       // Nur auf dem zentralen Server (Vertragspflicht), höchstens drei je Adresse und Tag.
       if (req.method === 'POST' && pfad === '/testbetrieb') {
         if (!vertragPflicht) throw new Fehler(404, 'Unbekannter Weg');
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = testZaehler.get(schluessel) ?? 0;
         if (n >= 3) throw new Fehler(429, 'Heute wurden von hier schon genug Testbetriebe angelegt. Bitte morgen noch einmal oder an mail@feif.space schreiben.');
@@ -632,7 +660,12 @@ export function erstelleDienst(
         const em = typeof email === 'string' ? email.trim() : '';
         if (!b || b.length > 120) throw new Fehler(400, 'Bitte den Namen des Betriebs angeben');
         if (!nm || nm.length > 80) throw new Fehler(400, 'Bitte Ihren Namen angeben');
-        if (em && !/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(em)) throw new Fehler(400, 'Die E-Mail-Adresse sieht nicht richtig aus');
+        if (em && (em.length > 200 || !/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(em))) throw new Fehler(400, 'Die E-Mail-Adresse sieht nicht richtig aus');
+        if (em && !(await postPruefen(em))) {
+          console.warn(`Testbetrieb abgelehnt: Mail-Domain ohne Post von ${wo}: ${em.split('@').pop()}`);
+          throw new Fehler(400, 'An diese E-Mail-Adresse kann keine Post zugestellt werden. Bitte eine andere angeben.');
+        }
+        kontoBremse();
         testZaehler.set(schluessel, n + 1);
         const id = speicher.betriebAnlegen(b);
         const e = speicher.einladen(id, nm, 'verwalter', 1);
@@ -666,14 +699,17 @@ export function erstelleDienst(
       // Weiterempfehlen: ohne Anmeldung (Einzelgerät mit eigener Kennung), mit Anmeldung gilt der Betrieb.
       if (req.method === 'POST' && pfad.startsWith('/empfehlung/')) {
         if (!empfehlungen) throw new Fehler(404, 'Unbekannter Weg');
-        const wo = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+        const wo = netz(herkunft(req));
         const schluessel = `e|${new Date().toISOString().slice(0, 10)}|${wo}`;
         const n = adressZaehler.get(schluessel) ?? 0;
         if (n >= 200) throw new Fehler(429, 'Heute schon viele Anfragen von hier.');
         adressZaehler.set(schluessel, n + 1);
         const t = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
         const angemeldet = t ? speicher.pruefe(t) : null;
-        const k = await koerper(req);
+        const k = (await koerper(req)) ?? {};
+        for (const f of ['geraet', 'code', 'email', 'store', 'produkt', 'token', 'jws']) {
+          if (k[f] !== undefined && k[f] !== null && typeof k[f] !== 'string') throw new Fehler(400, `${f} ist ein Text`);
+        }
         try {
           const betrieb = angemeldet && angemeldet.betrieb.art !== 'privat' && angemeldet.mitarbeiter.rolle !== 'empfaenger' ? angemeldet.betrieb.id : null;
           const inhaber = inhaberVon({ betrieb, geraet: k.geraet });

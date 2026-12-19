@@ -54,6 +54,7 @@ import { pythonHelfer } from './mail.mjs';
 import { nachricht as pushNachricht, tokensVon } from './push.mjs';
 import { formularMitDatei } from './raeume.mjs';
 import { belegung, buchbar, fahrtSchaetzen, feiertageIm, freieZeiten, fuenfMin, jetztLokal, leistungPruefen, minuten, personWaehlen, plusTage, wochentag } from './terminbuchung-zeiten.mjs';
+import { herkunft, netz } from './herkunft.mjs';
 
 export const AUFBEWAHRUNG_TAGE = 30;
 const BESTAETIGEN_MIN = 60;
@@ -694,7 +695,7 @@ export async function buchungOeffentlich(speicher, req, res, pfad, url, { push =
   const m = pfad.match(/^\/(buchen|gebucht)\/([A-Za-z0-9_-]+)$/);
   if (!m) return false;
   if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'HEAD') return false;
-  const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+  const ip = netz(herkunft(req));
 
   if (m[1] === 'gebucht') return eigeneBuchung(speicher, req, res, m[2], url, { push, post, basis, geheim, mindestMs, jetzt, ip, ortung });
 

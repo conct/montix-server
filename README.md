@@ -77,6 +77,8 @@ Geräte).
 | `MONTIX_KARTE` | `karte/karte.pmtiles` | Kartendatei für die Touren-Karten (siehe unten) |
 | `MONTIX_DATEN_AUTO` | aus | `an`: neue Karten- und Adressdaten nachts selbst holen (sonst nur Hinweis) |
 | `MONTIX_KARTE_QUELLE` | `https://montix.feif.space/karte/karte.pmtiles` | Woher `node verwalten.mjs karte` die Datei holt |
+| `MONTIX_NETZ_INTERN` | aus | `an`: Mailserver und Server der Spedition dürfen auch im Firmennetz oder auf diesem Rechner stehen (sonst nur im Internet, Schutz vor Abrufen ins eigene Netz) |
+| `MONTIX_KONTEN_JE_STUNDE` | 30 | Neue Privatkonten insgesamt je Stunde (Bremse gegen massenhaftes Anlegen) |
 | `TSE_ANBIETER`, `TSE_API_KEY`, `TSE_API_SECRET`, `TSE_TSS_ID` | leer | Barkasse: Vorgabe für die TSE bei fiskaly (sonst in der App einrichten) |
 | `MONTIX_EZB` | an | `aus`: keine EZB-Referenzkurse holen (dann zeigt die App bei Fremdwährung keinen ungefähren Euro-Betrag) |
 | `STUN_URLS` | `stun:stun.cloudflare.com:3478` | Anrufe: STUN-Server, Komma-getrennt |

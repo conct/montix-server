@@ -17,7 +17,7 @@ before(async () => {
   speicher = oeffneSpeicher(':memory:');
   betrieb = speicher.betriebAnlegen('Muster GmbH');
   const helfer = async (a) => (auftraege.push(a), antwortVon(a));
-  server = erstelleDienst(speicher, { zeitgeber: false, senden: () => {}, push: async () => {}, mailHelfer: helfer });
+  server = erstelleDienst(speicher, { zeitgeber: false, senden: () => {}, push: async () => {}, mailHelfer: helfer, netzPruefen: async () => {} });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   basis = `http://127.0.0.1:${server.address().port}`;
 });
@@ -153,7 +153,7 @@ test('Mitteilung bei neuer Mail: erst Stand merken, dann Absender und Betreff; a
   const auftr = [];
   let neu = () => ({ ok: true, uidnext: 10, gueltig: 1, mails: [], anzahl: 0 });
   const helfer = async (a) => (auftr.push(a), a.aktion === 'neu' ? neu(a) : { ok: true, ordner: [] });
-  const srv = erstelleDienst(sp, { zeitgeber: false, senden: () => {}, push: async (n) => void gepusht.push(...n), mailHelfer: helfer });
+  const srv = erstelleDienst(sp, { zeitgeber: false, senden: () => {}, push: async (n) => void gepusht.push(...n), mailHelfer: helfer, netzPruefen: async () => {} });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const b = `http://127.0.0.1:${srv.address().port}`;
   const ruf = async (pfad, token, body) => {

@@ -11,7 +11,7 @@ const B = {};
 async function starten(x, name) {
   x.speicher = oeffneSpeicher(':memory:');
   x.betrieb = x.speicher.betriebAnlegen(name);
-  x.server = erstelleDienst(x.speicher, { zeitgeber: false, senden: () => {}, push: async () => {}, adresseHolen: async () => ({ ok: true, json: async () => ({ features: [] }) }) });
+  x.server = erstelleDienst(x.speicher, { zeitgeber: false, senden: () => {}, push: async () => {}, netzPruefen: async () => {}, adresseHolen: async () => ({ ok: true, json: async () => ({ features: [] }) }) });
   await new Promise((r) => x.server.listen(0, '127.0.0.1', r));
   x.basis = `http://127.0.0.1:${x.server.address().port}`;
 }

@@ -1277,7 +1277,7 @@ test('Testbetrieb aus der App: Betrieb und Verwalter sofort, Stand in /ich, Gren
   const { oeffneSpeicher } = await import('../speicher.mjs');
   const brief = [];
   const sp = oeffneSpeicher(mkdtempSync(pj(tmpdir(), 'tb-')));
-  const srv = dienst(sp, { zeitgeber: false, vertragPflicht: true, senden: (an, m) => brief.push({ an: an.map((e) => e.email), ...m }), push: async () => {}, postfachUmgebung: {} });
+  const srv = dienst(sp, { zeitgeber: false, vertragPflicht: true, senden: (an, m) => brief.push({ an: an.map((e) => e.email), ...m }), push: async () => {}, postfachUmgebung: {}, postPruefen: async () => true });
   await new Promise((ok) => srv.listen(0, ok));
   const b = `http://127.0.0.1:${srv.address().port}`;
   const post = (body) => fetch(`${b}/testbetrieb`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
