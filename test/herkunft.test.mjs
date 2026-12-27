@@ -51,7 +51,7 @@ test('Dienst: Muster abgelehnt, Bremse nicht per X-Forwarded-For umgehbar, Konte
   console.warn = (...a) => warnungen.push(a.join(' '));
   const srv = erstelleDienst(sp, {
     zeitgeber: false, vertragPflicht: true, senden: () => {}, push: async () => {}, postfachUmgebung: {},
-    privatJeTag: 2, kontenJeStunde: 4,
+    privatJeTag: 2, kontenJeStunde: 4, fehlerJeStunde: 2,
     postPruefen: async (m) => !m.endsWith('@i949lab.dev'),
     netzPruefen: (h) => oeffentlich(h, { umgebung: {}, suchen: async () => [{ address: '93.184.216.34' }] }),
   });
@@ -85,6 +85,13 @@ test('Dienst: Muster abgelehnt, Bremse nicht per X-Forwarded-For umgehbar, Konte
     const zuViel = await post('/testbetrieb', { betrieb: 'Drei', name: 'Z' });
     assert.equal(zuViel.status, 429);
     assert.ok(warnungen.some((w) => w.startsWith('Kontenbremse: ')));
+
+    // Fehlermeldungen ohne Anmeldung: insgesamt zwei je Stunde, auch von wechselnden Adressen; angemeldet weiter möglich.
+    const melde = (ip, kopf = {}) => post('/fehler', { text: 'Etwas hakt' }, { 'x-forwarded-for': ip, ...kopf });
+    assert.equal((await melde('203.0.113.1')).status, 200);
+    assert.equal((await melde('203.0.113.2')).status, 200);
+    assert.equal((await melde('203.0.113.3')).status, 429);
+    assert.equal((await melde('203.0.113.4', { authorization: `Bearer ${t.token}` })).status, 200);
 
     // SSRF: Server der Spedition im eigenen Netz und Mailserver auf 127.0.0.1 werden abgelehnt.
     const auth = { authorization: `Bearer ${t.token}` };

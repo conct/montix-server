@@ -50,6 +50,7 @@ import { sendungMail } from './mailvorlage.mjs';
 import { karteWeg } from './karte.mjs';
 import { datenPruefen } from './datenstand.mjs';
 import { adressenWeg } from './adressen.mjs';
+import { erstelleParkplaetze, parkplaetzeWeg, ParkFehler } from './parkplaetze.mjs';
 import { lueckeMelden } from './hilfe.mjs';
 import { GERAETE_SEITE, geraeteDb, melden as geraetMelden, liste as geraeteListe } from './geraete.mjs';
 import { erstellePartner, PartnerFehler } from './partner.mjs';
@@ -376,6 +377,8 @@ export function erstelleDienst(
     privatJeTag = Number(process.env.MONTIX_PRIVAT_JE_TAG ?? 5),
     // Neue Konten insgesamt je Stunde (Privatkonten und Testbetriebe) — Bremse gegen verteilte Massenanlage.
     kontenJeStunde = Number(process.env.MONTIX_KONTEN_JE_STUNDE ?? 30),
+    // Fehlermeldungen ohne Anmeldung insgesamt je Stunde (jede ist eine Mail an den Support).
+    fehlerJeStunde = Number(process.env.MONTIX_FEHLER_JE_STUNDE ?? 30),
     // E-Mail beim Testbetrieb: Domain muss Post empfangen können (MX); in Tests ein Fänger.
     postPruefen = kannPostEmpfangen,
     // Mailserver und Server der Spedition müssen im Internet stehen (gegen SSRF); in Tests ein Fänger.
@@ -459,6 +462,8 @@ export function erstelleDienst(
   };
   const privatZaehler = new Map();
   const fehlerZaehler = new Map();
+  // Fehlermeldungen ohne Anmeldung, alle Adressen zusammen je Stunde — gegen eine Mailflut mit wechselnden Adressen.
+  let fehlerStunde = { stunde: '', n: 0 };
   const testZaehler = new Map();
   // Alle neuen Konten der laufenden Stunde (Privat und Testbetrieb zusammen).
   let kontenStunde = { stunde: '', n: 0 };
@@ -473,6 +478,7 @@ export function erstelleDienst(
   };
   const adressZaehler = new Map();
   const adresseSuchen = erstelleAdresssuche();
+  const parkplaetze = erstelleParkplaetze(speicher.speicherOrt ?? ordner);
   // Touren: Orte der Stopps (eigene Adressdatei) und Fahrzeiten (openrouteservice, wenn MONTIX_ORS_KEY gesetzt).
   const ortung = erstelleOrtung({ holen: adresseHolen, ordner: speicher.speicherOrt ?? ordner });
   const partner = erstellePartner({ speicher, holen: fernHolen, netzPruefen });
@@ -530,6 +536,20 @@ export function erstelleDienst(
       // Karten selbst ausgeliefert (Bibliotheken und Kacheln) — siehe karte.mjs.
       if (karteWeg(req, res, pfad)) return;
       if (adressenWeg(req, res, pfad)) return;
+      // Lkw-Parkplätze und Belegt-Meldungen, ohne Anmeldung — siehe parkplaetze.mjs.
+      const bremse = (art, grenze) => {
+        const schluessel = `${art}|${new Date().toISOString().slice(0, 10)}|${netz(herkunft(req))}`;
+        const n = adressZaehler.get(schluessel) ?? 0;
+        if (n >= grenze) throw new Fehler(429, 'Heute gab es von hier schon sehr viele Anfragen.');
+        if (adressZaehler.size > 10000) adressZaehler.clear();
+        adressZaehler.set(schluessel, n + 1);
+      };
+      try {
+        if (await parkplaetzeWeg(req, res, pfad, { url, parkplaetze, antwort, koerper: (q) => koerper(q, 2000), bremse })) return;
+      } catch (e) {
+        if (e instanceof ParkFehler) throw new Fehler(e.status, e.message);
+        throw e;
+      }
 
       // Geräte, die mit Montix funktionieren (Testdruck-Rückmeldungen) — siehe geraete.mjs.
       if (req.method === 'POST' && pfad === '/geraete/meldung') {
@@ -623,6 +643,12 @@ export function erstelleDienst(
         fehlerZaehler.set(schluessel, n + 1);
         const t = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
         const angemeldet = t ? speicher.pruefe(t) : null;
+        if (!angemeldet) {
+          const stunde = new Date().toISOString().slice(0, 13);
+          if (fehlerStunde.stunde !== stunde) fehlerStunde = { stunde, n: 0 };
+          if (fehlerStunde.n >= fehlerJeStunde) throw new Fehler(429, 'Gerade kommen sehr viele Meldungen. Bitte in einer Stunde noch einmal oder per E-Mail an mail@feif.space.');
+          fehlerStunde.n += 1;
+        }
         try {
           return antwort(res, 200, fehlerMelden(await koerper(req), angemeldet || null, senden));
         } catch (e) {
@@ -1233,6 +1259,7 @@ export function erstelleDienst(
       if ((minuten + 1) % 5 === 0) void mailMelden().catch((e) => console.error('Mail melden', e));
       if (++minuten % 60 === 0) {
         aufraeumen();
+        parkplaetze.aufraeumen();
         void abos.auffrischen();
         void empfehlungen?.pruefen();
         // Kurse vorab holen, damit /kurse nicht warten muss (BMF höchstens einmal am Tag, EZB zweimal).
@@ -1255,6 +1282,7 @@ export function erstelleDienst(
     socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   });
   server.on('close', () => rtc.schliessen());
+  server.on('close', () => parkplaetze.schliessen());
   server.rtc = rtc;
   server.pruefeAlarme = pruefeAlarme;
   server.partnerWeiterleiten = partner.weiterleiten;
